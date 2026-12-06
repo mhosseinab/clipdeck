@@ -195,3 +195,179 @@ files):
   [Inferred]. Schedule Windows last and keep the overlay simple there.
 - Open risk: crates.io publishing (§0.1) blocks the current release flow if
   it isn't decided first.
+
+## 7. Feature traceability: every Figma feature has a home
+
+Status: **E** = exists today, so port it with the same behavior. **N** = new
+behavior, so update the contract, fixtures and `verify.rs` first. **P** = new
+only on some platforms, so update the §12 capability matrix. Work-package
+ids (WP) refer to §8. Status was checked by grepping today's code
+(`apps/linux/crates`) [Verified for rows marked E unless noted].
+
+### Overlay (Figma: Screens › Overlay, nodes 3:2 / 3:389 / 3:265)
+
+| Feature | Status | Crate | WP |
+| --- | --- | --- | --- |
+| Window: rounded, shadowed, dark/light from tokens | E (look is new) | `clipboard_view`, `theme` | 2, 5 |
+| Sidebar: History / Pinned / boards | E | `clipboard_view::sidebar` | 5 |
+| Sidebar: per-row counts | N (count query, bounded) | `clipdeck_core::store`, view | 5 |
+| Sidebar: Paste Stack entry → stack panel | N (UI; stack ops are E) | `clipboard_view::stack_panel` | 6 |
+| Boards: create (+), rename, delete, drop target | E | `clipboard_view::sidebar`, `dialogs` | 5, 7 |
+| Capture status + Pause in sidebar | E (`watchEnabled`; tray has it) | `clipboard_view` | 5 |
+| Search field with focus ring, caret | E | `ui::TextInput` | 4, 5 |
+| `Ctrl+F` focuses search | N | `clipdeck_actions` | 1, 5 |
+| Type filter chips (All/Text/Links/Code/Images/Colors/Files) | N (filter by `type`; HTML folds into Text — decide) | core query + view | 1, 5 |
+| Settings / close buttons | E | view | 5 |
+| Card strip, horizontal, bounded paging, selection | E | `clipboard_view::strip` | 5 |
+| Card: type badge + **source app** in header | E data / N display | `ui::ClipCard` | 4 |
+| Card previews: text, code (mono), link (favicon slot + title + host), image thumb, color swatch + hex/rgb, file list | E (link title + favicon: P/N, §12 `generateLinkPreviews`) | `ui::ClipCard` | 4, 9 |
+| Card footer: relative time · size; `Enter` keycap on selection | E/N | `ui::ClipCard` | 4 |
+| Card actions: pin ☆ (E), stack ≡ (E), more ⋯ → context menu (N) | mixed | `ui::ClipCard` | 4, 6 |
+| `P` pin shortcut | N | actions | 1, 5 |
+| Hint bar with keycaps | E | `ui::Hint` | 4, 5 |
+| Empty / no-results state + Clear search | N (UI only) | view | 5 |
+
+### Context menu (Figma: 3:193, submenu 3:244)
+
+| Feature | Status | WP |
+| --- | --- | --- |
+| Open on right-click, Menu key, Shift+F10; arrow/Enter/Esc navigation; Esc closes the menu before the overlay | N | 1, 6 |
+| Copy & close / Copy / Copy as plain text / Edit / Pin / Add to stack / Delete | E actions, N entry point | 6 |
+| Move to board › submenu + New board… | E (drag) / N (menu path) | 6, 7 |
+| Remove from board (only inside a board) | E | 6, 7 |
+| Open link in browser (link only) | N | 6, 9 |
+| Save image as… (image only) | N (copies the original file, encrypted mode decrypts to the chosen path only after an explicit confirmation) | 1, 6, 9 |
+| Copy hex / rgb (color only) | N | 6 |
+
+### Dialogs and panels (Figma: section "Settings & Dialogs")
+
+| Feature | Status | WP |
+| --- | --- | --- |
+| Delete clip confirm (+ "don't ask again this session") | E confirm / N checkbox | 1, 7 |
+| Remove from board: Remove / Delete everywhere | E | 7 |
+| Edit clip (mono editor, Ctrl+Enter save, Esc cancel) | E | 7 |
+| First launch: Encrypted vs Plain, Quit / Start capturing | E | 7 |
+| Paste stack panel: FIFO/LIFO toggle, ordered rows, unstack ✕, Clear | E ops / N panel | 6 |
+
+### Settings (Figma: section "Settings — all sections" + General 4:535)
+
+| Section | Controls | Status | WP |
+| --- | --- | --- | --- |
+| General | shortcut recorder, launch at login, watch, theme **System**/Dark/Light, sounds, keep-up-to | E; `System` theme N | 8 |
+| Shortcuts | recorder states (idle/recording/Esc), GNOME Wayland note, overlay key list (read-only) | E recorder / N page | 8 |
+| Privacy | watch, transient, confidential, excluded apps chips, screen-share hide, link icons | E settings, P per OS | 8, 9 |
+| Storage & Security | mode card + Convert, data folder, keep-up-to, export, import, **Clear history**, restart banner | E (clear exists in core; UI N) | 7, 8 |
+| Paste & Stack | always plain, plain-text apps chips, stack order, sounds | E | 8 |
+| Hooks | event/command rows, add, remove, notes; Windows `cmd /C` | E; Windows shell N | 1, 8, 9 |
+| Sync | folder picker, status, disabled-while-encrypted banner | E | 8 |
+| About | version + platform/backend, open data folder, copy diagnostics, source, license | N page | 8 |
+| Back ←, Revert / Save footer, "applies after restart" | E (Back) / N (explicit Save/Revert) | 1, 8 |
+
+### Tray (Figma: section "Tray", 9:781 / 9:821)
+
+| Feature | Status | WP |
+| --- | --- | --- |
+| Icon states Idle / Paused / Locked / Stack-active (badge composited in code) | E idle+paused / N others | 10 |
+| Menu: Open, Recent ×3, Paste stack › (Pop next, items, Clear), Pause ✓, Settings…, Quit | E partially (today: ksni menu) / N recent + stack submenu | 1, 10 |
+| Per-OS backends and click behavior | P | 10 |
+
+## 8. Work packages and steps
+
+Each WP finishes with `cargo test --workspace` green and
+`bash scripts/check.sh spec` green. Bug fixes start red-green.
+
+**WP1: Contract (no code).**
+1. Write an ADR: GPUI, the crate layout, and the §0 decisions.
+2. `behavior.md` §13: context menu, type filters, `P` / `Ctrl+F` / Menu /
+   Shift+F10, Save image, Open link, Copy hex/rgb, empty state, delete
+   "don't ask again", and explicit Settings Save/Revert.
+3. §1.3 / `settings-defaults.json`: `theme` enum gains `system`. Decide the
+   default: keep `dark` for compatibility.
+4. §12: per-OS capability matrix (§2 of this doc) and tray rules
+   (recent clips hidden while locked).
+5. §8: hook shell per OS (`/bin/sh -c` vs `cmd /C`).
+6. Fixtures: `keymap.json` (key → action), `context-menu.json` (type →
+   visible rows), `type-filter.json` (type → chip). Add matching checks to
+   `verify.rs`.
+
+**WP2: Workspace and theme.**
+1. Root workspace; `git mv` core to `crates/clipdeck_core`.
+2. Pin `gpui`/`gpui_platform` to one Zed rev and add a toolchain file.
+3. `theme`: generate JSON from Figma `cd/color` and `cd/dimension` (port
+   pustman's figma-tokens-to-theme). Add a contrast test for both modes.
+4. The `clipdeck` binary opens an empty GPUI window and can toggle it.
+
+**WP3: Platform crate (Linux first).** Traits, plus a fake for every trait.
+1. Clipboard watcher/writer (port `worker.rs`, single owner thread).
+2. Hotkey, secret (`keyring`), autostart, IPC (Unix socket), source app.
+3. Effects runner calling the traits, and hooks.
+
+**WP4: `ui` components.** One per Figma component: Keycap, Hint,
+SidebarItem, FilterChip, IconButton, Button, Toggle, SegmentedControl,
+TextInput, ShortcutRecorder, ChipList, MenuItem, ContextMenu, Dialog,
+ClipCard (6 types × default/selected/hover).
+1. Build each component with its doc line pointing to its Figma node.
+2. Add each to a story/gallery binary.
+3. Write behavior tests with `TestAppContext`.
+
+**WP5: Overlay.**
+1. Make `AppModel` the single mutation path (port `state.rs`), with
+   generation ids.
+2. Background page reader (64 rows, bounded prefixes) and stale rejection.
+3. Count queries and the type-filter query (index on `type`; no full
+   bodies).
+4. Sidebar, toolbar, strip (custom horizontal windowing), hint bar, empty
+   state.
+5. Thumbnail LRU (8 MiB / 256) feeding `img`.
+6. Keymap from `clipdeck_actions`. Tests replay `keymap.json`.
+
+**WP6: Context menu and paste stack.**
+1. The menu is driven by `context-menu.json`. Use anchored GPUI
+   positioning, submenu, keyboard navigation, and Esc ordering.
+2. Wire actions to existing AppModel methods. Add new ones for Open link,
+   Copy hex/rgb, and Save image (WP9 supplies the OS dialog and opener).
+3. Stack panel: list, FIFO/LIFO, unstack, Clear.
+
+**WP7: Dialogs.**
+1. Delete (with a session-scoped "don't ask again"), Remove from board,
+   Edit, first-launch choice, board create/rename/delete, Clear history.
+2. Each dialog traps focus and gives Esc and Enter the expected roles.
+
+**WP8: Settings.**
+1. A draft-settings entity: Save commits through AppModel, Revert discards,
+   and Back keeps the edits.
+2. Pages for all 8 sections. Capability rows are filtered by `platform`
+   capabilities.
+3. Storage convert reuses the `security.rs` flow. Export/import use the
+   file dialog.
+4. About: version, backend (X11/Wayland/macOS/Windows), and Copy
+   diagnostics with no clip content.
+
+**WP9: Per-OS capabilities.**
+1. macOS: changeCount poll, `org.nspasteboard` markers, frontmost app,
+   `sharingType`, LaunchAgent, Keychain.
+2. Windows: clipboard listener, exclusion formats, foreground exe, display
+   affinity, Run key, Credential Manager, named pipe, `cmd /C` hooks.
+3. Every OS: open URL, save-file dialog (GPUI `prompt_for_new_path` or
+   native), favicon fetch behind `generateLinkPreviews` with the limits
+   from §12.
+
+**WP10: Tray.**
+1. `tray-icon` with `ksni` on Linux; create the tray on the main thread
+   after the loop starts (all OSes).
+2. Display snapshot: watch state, stack items, 3 recent previews (omitted
+   when locked).
+3. Badge compositing on the RGBA buffer. Light/dark icon swap on
+   Windows/Linux, template icon on macOS.
+4. Click semantics per OS (§3a). Detect a missing SNI watcher and report it
+   in Settings › About.
+5. Blocked on user-provided icon artwork.
+
+**WP11: Parity, packaging, cutover.** Phases 5–8 of §4: old and new
+builds side by side on Linux, then macOS, Windows, packaging. No release
+without your go-ahead.
+
+### Dependencies
+
+WP1 → WP2 → (WP3 ∥ WP4) → WP5 → (WP6 ∥ WP7 ∥ WP8) → WP9 → WP10 → WP11.
+WP10's Linux part can start after WP3.
