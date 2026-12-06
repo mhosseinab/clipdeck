@@ -134,6 +134,15 @@ original.
 - Deb: cargo-deb; asset paths resolve from the package dir; `LICENSE` must
   exist at both `apps/linux/LICENSE` and `apps/linux/crates/app/LICENSE`.
 
+## GPUI workspace (root `Cargo.toml`)
+
+The multiplatform app lives in `crates/` (see `docs/gpui-refactor-plan.md` §9);
+`apps/linux` is the legacy winit app kept until parity. Run tests with
+`cargo test --workspace` at the repo root. For frame QA without input injection,
+run under `Xvfb` with `mesa-vulkan-drivers` (lavapipe), set `CLIPDECK_DUMP_UI`
+and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION`, then
+capture the X root window.
+
 ## Build, test, verify
 
 1. `cargo test --workspace` (in `apps/linux/`) — must be 0 failures before any

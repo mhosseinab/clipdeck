@@ -371,3 +371,29 @@ without your go-ahead.
 
 WP1 → WP2 → (WP3 ∥ WP4) → WP5 → (WP6 ∥ WP7 ∥ WP8) → WP9 → WP10 → WP11.
 WP10's Linux part can start after WP3.
+
+## 9. Implementation status (2026-12-06)
+
+Crate naming as built: `clipdeck-core`, `clipdeck-daemon` (runtime without UI;
+replaces the planned "platform" crate), `clipdeck-theme`, `clipdeck-ui`
+(components), `clipdeck-app` (binary `clipdeck`: controller, overlay,
+settings, tray, thumbnails).
+
+Done and tested on Linux:
+- One dispatcher (`clipdeck-app/src/controller.rs`, GPUI-free, unit tested).
+- Key routing, context menu rows, chips and color conversion checked against `keymap.json`, `context-menu.json` and `type-filter.json`.
+- Overlay: sidebar with counts, search, chips, paged strip, hint bar, context menu with board submenu, paste stack panel, all dialogs, empty state and privacy prompt.
+- Settings window: all 8 sections, with a draft that supports Save, Revert and Back.
+- Linux tray (ksni) following the §13.3 menu contract.
+- Thumbnail LRU with the specified size and count limits.
+- Autostart per OS; settings commit through `AppState::apply_settings`.
+- Frame-dump QA under Xvfb with lavapipe: `CLIPDECK_DUMP_UI` plus `CLIPDECK_DUMP_STATE` (steps: `select:N`, `menu[:submenu]`, `delete`, `edit`, `stack`, `chip:ID`, `query:TEXT`, `view:ID`, `newboard`, `settings`) and `CLIPDECK_DUMP_SECTION`.
+
+Open:
+- **Windows (blocked, security decision).** `clipdeck-core` (crypto.rs, store.rs) and `clipdeck-daemon` (profile.rs, security.rs) depend on Unix owner-only modes and inode identity checks for key and database files. A Windows port needs an ACL-based equivalent (owner-only DACL plus file-ID identity checks). It must not be weakened silently; it needs a reviewed design.
+- macOS: not compiled here. Still to do: tray-icon on the main thread, global hotkey registration on the main thread, and the keychain path.
+- Windows IPC (named pipe) depends on the item above.
+- Tray state artwork (idle, paused, locked, stack-active) waits for icons from the user. Every state currently uses the existing tray icon, with the tooltip and status changing.
+- Always-on-top: the overlay uses `WindowKind::Floating`. That floats on macOS. On Linux X11 the `_NET_WM_STATE_ABOVE` hint the legacy app set is not applied yet.
+- The text field has no IME composition (tracked limitation).
+- Packaging (deb, app bundle, installer) and CI for the root workspace.
