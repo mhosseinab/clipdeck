@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod events;
 pub mod hotkey;
 pub mod page_loader;
+pub mod platform;
 pub mod security;
 pub mod sounds;
 pub mod state;
