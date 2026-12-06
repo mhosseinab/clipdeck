@@ -388,6 +388,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(unix)] // "/sandbox/data" is not an absolute path on Windows.
     #[test]
     fn profile_directory_respects_xdg_and_explicit_override() {
         let home = Some("/home/test".into());

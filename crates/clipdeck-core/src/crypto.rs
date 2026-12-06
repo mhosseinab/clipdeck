@@ -32,7 +32,7 @@ pub struct EncryptionKey(Arc<Zeroizing<[u8; 32]>>);
 impl EncryptionKey {
     pub fn generate() -> io::Result<Self> {
         let mut bytes = Zeroizing::new([0; 32]);
-        File::open("/dev/urandom")?.read_exact(bytes.as_mut())?;
+        getrandom::fill(bytes.as_mut()).map_err(io::Error::other)?;
         Ok(Self(Arc::new(bytes)))
     }
     pub fn from_hex(value: &str) -> Result<Self, String> {
@@ -221,7 +221,8 @@ fn export_database_inner(
         .into());
     }
     drop(check);
-    File::open(destination)?.sync_all()?;
+    // Windows flushes only handles opened for writing.
+    OpenOptions::new().write(true).open(destination)?.sync_all()?;
     sync_parent(destination)?;
     cleanup.keep = true;
     Ok(())
@@ -235,7 +236,7 @@ pub fn write_image(path: &Path, bytes: Vec<u8>, key: Option<&EncryptionKey>) -> 
     let mut nonce = [0; NONCE_BYTES];
     let mut tag = None;
     if let Some(key) = key {
-        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        getrandom::fill(&mut nonce).map_err(io::Error::other)?;
         let derived = key.image_key();
         let cipher = XChaCha20Poly1305::new_from_slice(derived.as_ref())
             .map_err(|_| io::Error::other("Invalid image encryption key"))?;

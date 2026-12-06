@@ -359,6 +359,7 @@ mod tests {
         assert_eq!(app.settings().stack_direction, before.stack_direction);
         assert_eq!(app.settings().max_items, 1);
         assert!(app.apply_settings(app.settings().clone()).watching.is_none());
+        drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -370,6 +371,7 @@ mod tests {
         assert!(app.store.pinboards.is_empty());
         app.add_named_pinboard(" Work ");
         assert_eq!(app.store.pinboards[0].name, "Work");
+        drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -382,6 +384,7 @@ mod tests {
         let item = ClipItem::from_import(&serde_json::json!({"id":"before-choice","type":"text","content":"not consented"})).unwrap();
         app.record_captured_image(item, None, None);
         assert!(app.store.is_empty(), "first-run choice must precede collection");
+        drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -399,6 +402,7 @@ mod tests {
         assert!(effects.hooks.is_empty(), "unused hook payload duplicates a full clip");
         let WritePayload::Text(copied) = &effects.writes[0].0 else { panic!("text payload expected") };
         assert_eq!(copied, &content, "copy must fetch full text, not its card excerpt");
+        drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -420,6 +424,7 @@ mod tests {
         app.store.settings.watch_enabled = true;
         app.record_captured(item, Some("TestApp".into()));
         assert_eq!(app.store.len(), 1, "capture resumes when enabled");
+        drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 }
