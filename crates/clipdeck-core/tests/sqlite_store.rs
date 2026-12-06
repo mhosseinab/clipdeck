@@ -305,7 +305,7 @@ fn encrypted_store_and_external_images_require_the_matching_key() {
     let profile = Profile::new();
     let key = EncryptionKey::generate().unwrap();
     let mut store = Store::try_open_with_key(&profile.0, Some(key.clone())).unwrap();
-    let png = include_bytes!("../../../apps/linux/crates/app/assets/icon_tray.png");
+    let png = include_bytes!("../../clipdeck-app/assets/icon_tray.png");
     let mut picture = item(1, "encrypted-image.png");
     picture.image_file = Some("encrypted-image.png".into());
     store.add_item_with_image(picture, Some(png.to_vec()));
@@ -354,4 +354,29 @@ fn image_api_uses_file_revisions_and_rejects_escaping_paths() {
     assert!(store.put_image("../outside", b"no").is_err());
     assert!(store.image_bytes("../outside").is_none());
     assert!(store.image_info("../outside").is_none());
+}
+
+#[test]
+fn type_filter_and_view_counts_follow_the_ui_contract() {
+    let dir = std::env::temp_dir().join(format!("clipdeck-kinds-{}", clipdeck_core::store::uuid_v4ish()));
+    let mut store = clipdeck_core::Store::open(&dir);
+    for (id, kind, content) in [("a", "text", "hello"), ("b", "html", "<b>x</b>"), ("c", "link", "https://x.dev"), ("d", "code", "fn x() {}")] {
+        let item = clipdeck_core::ClipItem::from_import(&serde_json::json!({"id": id, "type": kind, "content": content})).unwrap();
+        store.add_item(item);
+    }
+    store.set_pinned("a", true);
+    store.push_stack("c");
+    let board = store.add_pinboard("Work");
+    store.set_board("d", Some(&board.id));
+    let text = store.page_kinds("", &clipdeck_core::ClipFilter::All, &[clipdeck_core::ItemType::Text, clipdeck_core::ItemType::Html], 0, 64);
+    assert_eq!(text.total, 2);
+    assert!(text.items.iter().all(|i| matches!(i.item_type, clipdeck_core::ItemType::Text | clipdeck_core::ItemType::Html)));
+    let pinned_links = store.page_kinds("", &clipdeck_core::ClipFilter::Pinned, &[clipdeck_core::ItemType::Link], 0, 64);
+    assert_eq!(pinned_links.total, 0, "filters combine by AND");
+    let searched = store.page_kinds("hello", &clipdeck_core::ClipFilter::All, &[clipdeck_core::ItemType::Text], 0, 64);
+    assert_eq!(searched.total, 1);
+    let counts = store.counts();
+    assert_eq!((counts.all, counts.pinned, counts.stacked), (4, 1, 1));
+    assert_eq!(counts.boards.get(&board.id), Some(&1));
+    std::fs::remove_dir_all(dir).ok();
 }

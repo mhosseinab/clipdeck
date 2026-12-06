@@ -18,6 +18,6 @@ pub use classify::classify;
 pub use crypto::EncryptionKey;
 pub use derive::{derive_pair, truncate_scalars};
 pub use hooks::{parse_hook_line, run_hooks};
-pub use store::{ClipFilter, ItemPage, StoreReader, ImportCounts, StackDir, Store, PAGE_SIZE, DISPLAY_CONTENT_CHARS, SQLITE_CACHE_KIB};
+pub use store::{ClipFilter, ItemPage, ViewCounts, StoreReader, ImportCounts, StackDir, Store, PAGE_SIZE, DISPLAY_CONTENT_CHARS, SQLITE_CACHE_KIB};
 pub use sync::{MergeCounts, SyncStore};
 pub use types::{ClipItem, Hook, ItemType, Pinboard, Settings, ELLIPSIS};

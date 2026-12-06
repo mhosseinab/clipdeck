@@ -32,6 +32,14 @@ pub struct ItemPage {
     pub total: usize,
     pub offset: usize,
 }
+/// Sidebar counts (spec §13.3): bounded aggregate queries, never item bodies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewCounts {
+    pub all: usize,
+    pub pinned: usize,
+    pub stacked: usize,
+    pub boards: std::collections::BTreeMap<String, usize>,
+}
 #[derive(Debug, Clone, Default)]
 pub struct ImportCounts {
     pub imported: usize,
@@ -76,8 +84,34 @@ impl StoreReader {
         offset: usize,
         limit: usize,
     ) -> rusqlite::Result<ItemPage> {
-        page(&self.conn, query, filter, offset, limit)
+        page(&self.conn, query, filter, &[], offset, limit)
     }
+    /// Like [`page`](Self::page), restricted to `kinds` (empty = every type).
+    pub fn page_kinds(
+        &self,
+        query: &str,
+        filter: &ClipFilter,
+        kinds: &[ItemType],
+        offset: usize,
+        limit: usize,
+    ) -> rusqlite::Result<ItemPage> {
+        page(&self.conn, query, filter, kinds, offset, limit)
+    }
+    pub fn counts(&self) -> rusqlite::Result<ViewCounts> {
+        counts(&self.conn)
+    }
+}
+fn counts(conn: &Connection) -> rusqlite::Result<ViewCounts> {
+    let (all, pinned, stacked) = conn.query_row(
+        "SELECT count(*), coalesce(sum(pinned=1),0), coalesce(sum(stack_order IS NOT NULL),0) FROM clips",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+    )?;
+    let mut stmt = conn.prepare("SELECT board, count(*) FROM clips WHERE board IS NOT NULL GROUP BY board")?;
+    let boards = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ViewCounts { all: all as usize, pinned: pinned as usize, stacked: stacked as usize, boards })
 }
 fn atomic<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
     conn.execute_batch("SAVEPOINT clipdeck_mutation")?;
@@ -129,11 +163,12 @@ fn page(
     conn: &Connection,
     query: &str,
     filter: &ClipFilter,
+    kinds: &[ItemType],
     offset: usize,
     limit: usize,
 ) -> rusqlite::Result<ItemPage> {
     let snapshot = conn.unchecked_transaction()?;
-    let result = page_rows(&snapshot, query, filter, offset, limit)?;
+    let result = page_rows(&snapshot, query, filter, kinds, offset, limit)?;
     snapshot.commit()?;
     Ok(result)
 }
@@ -141,6 +176,7 @@ fn page_rows(
     conn: &Connection,
     query: &str,
     filter: &ClipFilter,
+    kinds: &[ItemType],
     offset: usize,
     limit: usize,
 ) -> rusqlite::Result<ItemPage> {
@@ -160,7 +196,14 @@ fn page_rows(
     } else {
         " AND (instr(b.title_lower,?1)>0 OR instr(b.preview_lower,?1)>0 OR instr(b.content_lower,?1)>0)"
     };
-    let condition = format!("{predicate}{search}");
+    // Kinds are fixed enum literals, never user text, so inlining is safe.
+    let kind_filter = if kinds.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = kinds.iter().map(|k| format!("'{}'", k.as_str())).collect();
+        format!(" AND c.kind IN ({})", list.join(","))
+    };
+    let condition = format!("{predicate}{search}{kind_filter}");
     // Named positional parameters remain present even for an empty query/filter.
     let condition = format!("({condition}) AND (?1 IS NOT NULL) AND (?2 IS NOT NULL)");
     let total = conn.query_row(
@@ -370,7 +413,13 @@ impl Store {
         self.saved_boards = boards;
     }
     pub fn page(&self, query: &str, filter: &ClipFilter, offset: usize, limit: usize) -> ItemPage {
-        page(&self.conn, query, filter, offset, limit).expect("query history page")
+        page(&self.conn, query, filter, &[], offset, limit).expect("query history page")
+    }
+    pub fn page_kinds(&self, query: &str, filter: &ClipFilter, kinds: &[ItemType], offset: usize, limit: usize) -> ItemPage {
+        page(&self.conn, query, filter, kinds, offset, limit).expect("query history page")
+    }
+    pub fn counts(&self) -> ViewCounts {
+        counts(&self.conn).unwrap_or_default()
     }
     pub fn len(&self) -> usize {
         self.conn

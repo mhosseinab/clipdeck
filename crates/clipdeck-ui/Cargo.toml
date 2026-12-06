@@ -1,0 +1,11 @@
+[package]
+name = "clipdeck-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "ClipDeck GPUI component library"
+
+[dependencies]
+gpui.workspace = true
+clipdeck-theme.workspace = true

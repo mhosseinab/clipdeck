@@ -1,0 +1,17 @@
+//! ClipDeck runtime without UI. `AppState` (state.rs) is the single owner of
+//! mutable state; producers (capture worker, hotkey, tray, control socket)
+//! only send `AppEvent`s through `events::channel`, and the UI applies them on
+//! its main thread through one dispatcher. Nothing here depends on GPUI.
+
+pub mod events;
+pub mod hotkey;
+pub mod page_loader;
+pub mod security;
+pub mod sounds;
+pub mod state;
+pub mod worker;
+#[cfg(unix)]
+pub mod profile;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_ID: &str = "io.github.mhosseinab.clipdeck";

@@ -1,0 +1,20 @@
+[package]
+name = "clipdeck-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "ClipDeck clipboard manager (GPUI)"
+
+[[bin]]
+name = "clipdeck"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+clipdeck-core.workspace = true
+clipdeck-daemon.workspace = true
+clipdeck-theme.workspace = true
+clipdeck-ui.workspace = true
+futures.workspace = true
