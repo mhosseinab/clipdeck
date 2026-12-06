@@ -62,6 +62,10 @@ pub enum AppEvent {
     RenamePinboard { id: String, name: String },
     MoveToPinboard { id: String, pinboard_id: Option<String> },
     SaveEdit { id: String, content: String },
+    /// Copy text selected in a text input or read-only text.
+    CopyText { text: String },
+    /// Clipboard worker answered a paste request; `token` rejects stale answers.
+    Pasted { target: crate::text_edit::TextTarget, token: u64, text: String },
     SetShortcut { accel: String },
     ToggleSetting { key: &'static str },
 }

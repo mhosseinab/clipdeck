@@ -11,6 +11,7 @@ mod sounds;
 mod security;
 mod state;
 mod tray;
+mod text_edit;
 mod ui;
 mod worker;
 

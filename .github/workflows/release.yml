@@ -1,6 +1,7 @@
 name: Release
 
-# Builds the GPUI app for Linux, macOS and Windows and, for a pushed `v*` tag,
+# Builds the GPUI app for Linux, macOS and Windows and, for a pushed `v3.*`
+# (or later) tag,
 # publishes a GitHub release. A tag with a suffix (v3.0.0-alpha.2) becomes a
 # pre-release. Run it by hand (workflow_dispatch) for a dry run: everything is
 # built and kept as workflow artifacts, nothing is published.
@@ -27,7 +28,8 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    # v2.* tags release the legacy Linux app (release-linux-legacy.yml).
+    tags: ['v3.*', 'v4.*', 'v5.*', 'v6.*', 'v7.*', 'v8.*', 'v9.*']
   # Dry run on pull requests into main: builds and packages every format,
   # publishes nothing, macOS stays ad-hoc signed.
   pull_request:

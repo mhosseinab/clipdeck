@@ -112,7 +112,8 @@ original.
   on Show for release-frame QA; `delete`, `delete-board`, `remove-board` stage
   safe confirmation prompts, and `drop` stages timed move feedback. `drag`
   stages a display-only drag preview during
-  rendering. These modes are honored only with CLIPDECK_DUMP_UI and must be
+  rendering. `CLIPDECK_DUMP_TEXT=search|edit` stages a search query or clip edit
+  with a text selection and caret. These modes are honored only with CLIPDECK_DUMP_UI and must be
   unset for manual live QA so real pointer movement is not overridden.
   Native data lives in `<data_dir>/clipdeck.sqlite3`; old `clipdeck-store.json`
   files are ignored, including old settings. Only legacy JSON history may be
@@ -145,8 +146,10 @@ text selection with its menu), then capture the X root window.
 
 Release CI: `.github/workflows/release.yml` builds Linux (amd64/arm64 tar + deb),
 Windows (zip) and macOS (universal, Developer ID signed + notarized dmg) and
-publishes only on a pushed `v*` tag. Pushing a tag IS a release: never do it
-unless the user says so. `workflow_dispatch` is a publish-free dry run.
+publishes only on a pushed `v3.*` (or later) tag; `v2.*` tags release the
+legacy Linux app via `release-linux-legacy.yml`. Pushing a tag IS a release:
+never do it unless the user says so. Pull requests and `workflow_dispatch`
+run publish-free dry runs.
 Packaging scripts live in `scripts/release/`, macOS bundle data in `packaging/macos/`.
 
 ## Build, test, verify

@@ -20,6 +20,8 @@ pub enum WorkerCmd {
     SetWatching(bool),
     CaptureHandled,
     Write { payload: WritePayload, purpose: WritePurpose },
+    /// Read clipboard text for a paste into a text input.
+    ReadText { target: crate::text_edit::TextTarget, token: u64 },
 }
 
 pub struct Worker {
@@ -64,6 +66,10 @@ impl Worker {
             match self.cmd_rx.recv_timeout(Duration::from_millis(POLL_MS)) {
                 Ok(WorkerCmd::Write { payload, purpose }) => self.write(payload, purpose),
                 Ok(WorkerCmd::CaptureHandled) => self.capture_pending = false,
+                Ok(WorkerCmd::ReadText { target, token }) => {
+                    let text = self.clipboard().and_then(|clip| clip.get_text().ok()).unwrap_or_default();
+                    let _ = self.events.send_event(AppEvent::Pasted { target, token, text });
+                }
                 Ok(WorkerCmd::SetWatching(watching)) => {
                     self.capture_policy.set_watching(watching);
                     if watching {
