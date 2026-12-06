@@ -9,3 +9,6 @@ description = "ClipDeck GPUI component library"
 [dependencies]
 gpui.workspace = true
 clipdeck-theme.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

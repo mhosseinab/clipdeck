@@ -1,0 +1,167 @@
+{
+  "fixture": "text-menu",
+  "specRef": "spec/behavior.md#134-text-selection",
+  "description": "Right-click text menu rows and enabled state. 'input' is an editable field, 'readonly' is selectable card text. cut/copy need a non-empty selection, paste needs text on the clipboard and an editable field, selectAll and clear need non-empty text. cardRightClick: a secondary click inside a card opens the text menu only when that card holds a non-empty text selection, otherwise the card menu.",
+  "cases": [
+    {
+      "id": "input-empty",
+      "kind": "input",
+      "textLen": 0,
+      "selection": [
+        0,
+        0
+      ],
+      "clipboard": false,
+      "expected": [
+        [
+          "cut",
+          false
+        ],
+        [
+          "copy",
+          false
+        ],
+        [
+          "paste",
+          false
+        ],
+        [
+          "sep",
+          true
+        ],
+        [
+          "selectAll",
+          false
+        ],
+        [
+          "clear",
+          false
+        ]
+      ]
+    },
+    {
+      "id": "input-selected-with-clipboard",
+      "kind": "input",
+      "textLen": 5,
+      "selection": [
+        1,
+        3
+      ],
+      "clipboard": true,
+      "expected": [
+        [
+          "cut",
+          true
+        ],
+        [
+          "copy",
+          true
+        ],
+        [
+          "paste",
+          true
+        ],
+        [
+          "sep",
+          true
+        ],
+        [
+          "selectAll",
+          true
+        ],
+        [
+          "clear",
+          true
+        ]
+      ]
+    },
+    {
+      "id": "input-caret-only",
+      "kind": "input",
+      "textLen": 5,
+      "selection": [
+        2,
+        2
+      ],
+      "clipboard": true,
+      "expected": [
+        [
+          "cut",
+          false
+        ],
+        [
+          "copy",
+          false
+        ],
+        [
+          "paste",
+          true
+        ],
+        [
+          "sep",
+          true
+        ],
+        [
+          "selectAll",
+          true
+        ],
+        [
+          "clear",
+          true
+        ]
+      ]
+    },
+    {
+      "id": "readonly-selected",
+      "kind": "readonly",
+      "textLen": 9,
+      "selection": [
+        0,
+        4
+      ],
+      "clipboard": true,
+      "expected": [
+        [
+          "copy",
+          true
+        ],
+        [
+          "selectAll",
+          true
+        ]
+      ]
+    },
+    {
+      "id": "readonly-none",
+      "kind": "readonly",
+      "textLen": 9,
+      "selection": [
+        3,
+        3
+      ],
+      "clipboard": false,
+      "expected": [
+        [
+          "copy",
+          false
+        ],
+        [
+          "selectAll",
+          true
+        ]
+      ]
+    }
+  ],
+  "cardRightClick": [
+    {
+      "id": "no-selection",
+      "cardHasSelection": false,
+      "expected": "cardMenu"
+    },
+    {
+      "id": "selection-in-card",
+      "cardHasSelection": true,
+      "expected": "textMenu"
+    }
+  ]
+}

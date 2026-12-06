@@ -566,9 +566,29 @@ fn route_key(context: &str, key: &str, mods: &[&str]) -> &'static str {
             ("Escape", _) => "editorCancel",
             _ => "ignore",
         },
+        "text" => match (key, primary, shift) {
+            ("KeyC", true, _) => "copySelection",
+            ("KeyX", true, _) => "cutSelection",
+            ("KeyV", true, _) => "paste",
+            ("KeyA", true, _) => "selectAll",
+            ("ArrowLeft", false, true) => "extendLeft",
+            ("ArrowRight", false, true) => "extendRight",
+            ("ContextMenu", false, _) => "openTextMenu",
+            _ => "ignore",
+        },
         "settings" if key == "Escape" => "settingsBack",
         "recording" if key == "Escape" => "recordCancel",
         _ => "ignore",
+    }
+}
+
+fn text_menu(kind: &str, text_len: u64, selection: (u64, u64), clipboard: bool) -> Vec<(&'static str, bool)> {
+    let selected = selection.0 != selection.1;
+    let has_text = text_len > 0;
+    if kind == "input" {
+        vec![("cut", selected), ("copy", selected), ("paste", clipboard), ("sep", true), ("selectAll", has_text), ("clear", has_text)]
+    } else {
+        vec![("copy", selected), ("selectAll", has_text)]
     }
 }
 
@@ -853,6 +873,18 @@ fn validate(root: &Path) -> Result<Checks> {
     );
     for case in array(filter, "cases")? {
         checks.equal(json!(chip_types(string(case, "chip")?)), &case["expected"], label("type-filter", case, "types"));
+    }
+    let text = fixture("text-menu")?;
+    for case in array(&text, "cases")? {
+        let sel = case["selection"].as_array().ok_or("selection pair")?;
+        let pair = (sel[0].as_u64().ok_or("start")?, sel[1].as_u64().ok_or("end")?);
+        let rows: Vec<Value> = text_menu(string(case, "kind")?, case["textLen"].as_u64().ok_or("textLen")?, pair, truthy(&case["clipboard"]))
+            .into_iter().map(|(id, on)| json!([id, on])).collect();
+        checks.equal(json!(rows), &case["expected"], label("text-menu", case, "rows"));
+    }
+    for case in array(&text, "cardRightClick")? {
+        let menu = if truthy(&case["cardHasSelection"]) { "textMenu" } else { "cardMenu" };
+        checks.equal(json!(menu), &case["expected"], label("text-menu", case, "right-click"));
     }
     for case in array(fixture("accelerators")?, "recording")? {
         checks.equal(

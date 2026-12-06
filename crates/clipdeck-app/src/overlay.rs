@@ -9,7 +9,8 @@ use crate::thumbnails::Key as ThumbKey;
 use clipdeck_core::{ClipItem, ItemType};
 use clipdeck_daemon::events::AppEvent;
 use clipdeck_theme::{colors, Colors};
-use clipdeck_ui::{button, chip, hint, menu_item, menu_separator, sidebar_item, ButtonKind, TextField};
+use clipdeck_ui::surface::{input, label, root_handlers};
+use clipdeck_ui::{button, chip, hint, menu_item, menu_separator, sidebar_item, ButtonKind, TextHost, TextMenuRow, TextSurface};
 use gpui::{
     anchored, deferred, div, img, point, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, ObjectFit, ScrollHandle, ScrollEvent, SharedString, Window,
@@ -25,13 +26,36 @@ pub struct OverlayView {
     model: Entity<Model>,
     focus: FocusHandle,
     strip: ScrollHandle,
-    /// Caret state for the open dialog's text input, if any.
-    field: Option<TextField>,
-    /// Next typed character replaces the query (primary+A).
-    replace_query: bool,
+    /// Inputs ("search", "dialog") and card text selection (§13.4).
+    text: TextSurface,
     /// Selection at the last frame, to scroll a changed selection into view.
     shown_selection: Option<(usize, usize)>,
+    /// Frame-dump QA only: `CLIPDECK_DUMP_TEXT=search|card` stages a text
+    /// selection with its menu (honored only with CLIPDECK_DUMP_UI).
+    text_stage: Option<String>,
     _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl TextHost for OverlayView {
+    fn surface(&mut self) -> &mut TextSurface {
+        &mut self.text
+    }
+
+    fn field_changed(&mut self, owner: &str, cx: &mut Context<Self>) {
+        let Some(text) = self.text.fields.get(owner).map(|f| f.text.clone()) else { return };
+        match owner {
+            "search" => with_ctl(cx, |c| c.set_query(text)),
+            _ => with_ctl(cx, |c| {
+                if let Some(target) = c.dialog_text_mut() {
+                    *target = text;
+                }
+            }),
+        }
+    }
+
+    fn write_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        with_ctl(cx, |c| c.copy_text(text));
+    }
 }
 
 impl OverlayView {
@@ -41,7 +65,7 @@ impl OverlayView {
             cx.on_release(|_, cx| cx.defer(crate::app::overlay_closed)),
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
-        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), field: None, replace_query: false, shown_selection: None, _subscriptions: subscriptions }
+        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), text: TextSurface::default(), shown_selection: None, text_stage: dump_text_stage(), _subscriptions: subscriptions }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -52,16 +76,34 @@ impl OverlayView {
         &self.model.read(cx).ctl
     }
 
-    fn sync_field(&mut self, cx: &App) {
-        let text = match &self.ctl(cx).dialog {
+    /// Mirrors model text into the fields and picks the focused one:
+    /// the dialog's input while a dialog with one is open, else the search.
+    fn sync_fields(&mut self, cx: &App) {
+        let ctl = &self.model.read(cx).ctl;
+        let query = ctl.query.clone();
+        let dialog = match &ctl.dialog {
             Some(Dialog::NewBoard { name, .. }) | Some(Dialog::RenameBoard { name, .. }) => Some((name.clone(), false)),
             Some(Dialog::Editor { content, .. }) => Some((content.clone(), true)),
             _ => None,
         };
-        match (text, &self.field) {
-            (None, _) => self.field = None,
-            (Some((text, _)), Some(field)) if field.text == text => {}
-            (Some((text, multiline)), _) => self.field = Some(TextField::new(text, multiline)),
+        let has_dialog = ctl.dialog.is_some() || ctl.privacy_prompt;
+        self.text.sync_field("search", &query, false);
+        match dialog {
+            Some((text, multiline)) => {
+                let fresh = !self.text.fields.contains_key("dialog");
+                self.text.sync_field("dialog", &text, multiline);
+                if fresh {
+                    self.text.focused = Some("dialog".into());
+                }
+            }
+            None => self.text.remove_field("dialog"),
+        }
+        if has_dialog {
+            if self.text.focused.as_deref() == Some("search") {
+                self.text.focused = None;
+            }
+        } else if self.text.focused.is_none() {
+            self.text.focused = Some("search".into());
         }
     }
 
@@ -73,12 +115,74 @@ impl OverlayView {
         }
     }
 
+    /// The `text` key context (§13.4). Returns true when it consumed the key.
+    fn text_key(&mut self, key: &str, mods: Mods, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.text.menu.is_some() && key == "Escape" {
+            self.text.menu = None;
+            cx.notify();
+            return true;
+        }
+        let field_selected = self.text.focused_field().is_some_and(|(_, f)| f.has_selection());
+        let any_selected = field_selected || self.text.readonly_selected().is_some();
+        if self.text.active() {
+            if let Some(action) = route_key(KeyContext::Text, key, mods) {
+                let done = match action {
+                    KeyAction::CopySelection if any_selected => clipdeck_ui::surface::apply_action(self, TextMenuRow::Copy, cx),
+                    KeyAction::CutSelection if field_selected => clipdeck_ui::surface::apply_action(self, TextMenuRow::Cut, cx),
+                    KeyAction::Paste if self.text.focused.is_some() => clipdeck_ui::surface::apply_action(self, TextMenuRow::Paste, cx),
+                    KeyAction::SelectAll => clipdeck_ui::surface::apply_action(self, TextMenuRow::SelectAll, cx),
+                    KeyAction::ExtendLeft => clipdeck_ui::surface::extend(self, false, cx),
+                    KeyAction::ExtendRight => clipdeck_ui::surface::extend(self, true, cx),
+                    KeyAction::OpenTextMenu if any_selected || self.text.focused.as_deref() == Some("dialog") => {
+                        let editable = !self.text.readonly_selected().is_some();
+                        let owner = if editable {
+                            self.text.focused.clone().unwrap_or_default()
+                        } else {
+                            self.text.selection.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+                        };
+                        self.text.menu = Some(clipdeck_ui::TextMenu { owner, position: point(px(420.), px(160.)), editable });
+                        cx.notify();
+                        true
+                    }
+                    _ => false,
+                };
+                if done {
+                    return true;
+                }
+            }
+        }
+        // Editing keys for the dialog input. The search field takes only
+        // typing and Backspace here; arrows keep selecting cards.
+        let owner = self.text.focused.clone();
+        let is_edit_key = match owner.as_deref() {
+            Some("dialog") => !matches!(key, "Escape") && !(key == "Enter" && (!self.text.fields.get("dialog").is_some_and(|f| f.multiline) || mods.primary)),
+            Some("search") => !mods.primary && (key == "Backspace" || keystroke.key_char.as_deref().is_some_and(|c| !c.chars().any(char::is_control))),
+            _ => false,
+        };
+        if !is_edit_key {
+            return false;
+        }
+        let owner = owner.expect("focused field");
+        let handled = self.text.fields.get_mut(&owner).is_some_and(|f| f.handle(keystroke));
+        if handled {
+            self.text.clear_selection();
+            self.field_changed(&owner, cx);
+            cx.notify();
+        }
+        handled
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let primary = if cfg!(target_os = "macos") { keystroke.modifiers.platform } else { keystroke.modifiers.control };
         let mods = Mods { primary, shift: keystroke.modifiers.shift };
         let key = fixture_key_name(&keystroke.key);
-        self.sync_field(cx);
+        self.sync_fields(cx);
+        cx.stop_propagation();
+        if self.text_key(&key, mods, keystroke, cx) {
+            window.refresh();
+            return;
+        }
         let ctl = self.ctl(cx);
         let context = if ctl.privacy_prompt {
             KeyContext::Dialog
@@ -89,78 +193,38 @@ impl OverlayView {
         } else {
             KeyContext::Strip
         };
-        let action = route_key(context, &key, mods);
-        cx.stop_propagation();
-
-        // Text inputs in dialogs take editing keys first.
-        if matches!(context, KeyContext::Dialog | KeyContext::Editor) && !matches!(action, Some(KeyAction::DialogCancel | KeyAction::DialogConfirm | KeyAction::EditorSave | KeyAction::EditorCancel)) {
-            if let Some(field) = self.field.as_mut() {
-                let handled = if primary && keystroke.key == "v" {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        field.insert(&text);
-                    }
-                    true
-                } else {
-                    field.handle(keystroke)
-                };
-                if handled {
-                    let text = field.text.clone();
-                    with_ctl(cx, |ctl| {
-                        if let Some(target) = ctl.dialog_text_mut() {
-                            *target = text;
-                        }
-                    });
-                    return;
-                }
-            }
-        }
-
-        let Some(action) = action else {
-            // Unlisted printable characters type into the search (keymap.json).
-            if context == KeyContext::Strip && !primary {
-                if let Some(ch) = keystroke.key_char.clone().filter(|c| !c.chars().any(char::is_control)) {
-                    self.push_query(&ch, cx);
-                }
-            }
-            return;
-        };
+        let Some(action) = route_key(context, &key, mods) else { return };
         use KeyAction::*;
         match action {
-            SelectPrev => {
-                with_ctl(cx, |c| c.select_prev());
-                self.scroll_to_selected(cx);
-            }
-            SelectNext => {
-                with_ctl(cx, |c| c.select_next());
-                self.scroll_to_selected(cx);
-            }
+            SelectPrev => with_ctl(cx, |c| c.select_prev()),
+            SelectNext => with_ctl(cx, |c| c.select_next()),
             CopyClose => with_ctl(cx, |c| c.copy_close(false)),
             CopyPlainClose => with_ctl(cx, |c| c.copy_close(true)),
             Copy => with_ctl(cx, |c| c.copy_selected()),
             Edit => with_ctl(cx, |c| c.begin_edit()),
             ToggleStack => with_ctl(cx, |c| c.toggle_stack()),
             TogglePin => with_ctl(cx, |c| c.toggle_pin()),
-            FocusSearch => self.replace_query = false,
-            SelectQuery => self.replace_query = !self.ctl(cx).query.is_empty(),
-            Delete => with_ctl(cx, |c| c.request_delete()),
-            QueryPop => {
-                let mut query = self.ctl(cx).query.clone();
-                if self.replace_query { query.clear() } else { query.pop(); }
-                self.replace_query = false;
-                with_ctl(cx, |c| c.set_query(query));
+            FocusSearch => {
+                self.text.clear_selection();
+                self.text.focused = Some("search".into());
             }
-            QueryPush => {
-                if let Some(ch) = keystroke.key_char.clone() {
-                    self.push_query(&ch, cx);
+            SelectQuery => {
+                self.text.clear_selection();
+                if let Some(f) = self.text.fields.get_mut("search") {
+                    f.select_all();
                 }
             }
+            Delete => with_ctl(cx, |c| c.request_delete()),
+            QueryPop | QueryPush => {}
             OpenMenu => {
                 let ctl = self.ctl(cx);
                 let x = SIDEBAR_W + 24. + (ctl.selected.saturating_sub(ctl.page_offset)) as f32 * STRIDE + f32::from(self.strip.offset().x);
                 with_ctl(cx, |c| c.open_menu(c.selected, (x.max(SIDEBAR_W), 140.)));
             }
             Close => {
-                if self.ctl(cx).query.is_empty() {
+                if self.text.readonly_selected().is_some() {
+                    self.text.clear_selection();
+                } else if self.ctl(cx).query.is_empty() {
                     dispatch(AppEvent::Hide, cx);
                 } else {
                     with_ctl(cx, |c| c.clear_search());
@@ -180,42 +244,29 @@ impl OverlayView {
                 }
             }
             DialogConfirm | EditorSave => with_ctl(cx, |c| c.dialog_confirm()),
-            InsertNewline => {
-                if let Some(field) = self.field.as_mut() {
-                    field.insert("\n");
-                    let text = field.text.clone();
-                    with_ctl(cx, |c| {
-                        if let Some(t) = c.dialog_text_mut() {
-                            *t = text;
-                        }
-                    });
-                }
-            }
-            SettingsBack | RecordCancel => {}
+            InsertNewline | SettingsBack | RecordCancel => {}
+            CopySelection | CutSelection | Paste | SelectAll | ExtendLeft | ExtendRight | OpenTextMenu => {}
         }
-        self.sync_field(cx);
+        self.sync_fields(cx);
         window.refresh();
     }
 
-    fn push_query(&mut self, ch: &str, cx: &mut Context<Self>) {
-        let mut query = if self.replace_query { String::new() } else { self.ctl(cx).query.clone() };
-        self.replace_query = false;
-        query.push_str(ch);
-        with_ctl(cx, |c| c.set_query(query));
-    }
-
     fn on_wheel(&mut self, _: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let ctl = self.ctl(cx);
         let first = ((-f32::from(self.strip.offset().x)) / STRIDE).max(0.) as usize;
-        if first != ctl.selected || true {
-            with_ctl(cx, |c| c.set_anchor(first));
-        }
+        with_ctl(cx, |c| c.set_anchor(first));
     }
 }
 
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_field(cx);
+        self.sync_fields(cx);
+        self.text.begin_frame();
+        if self.text_stage.as_deref() == Some("search") && !self.ctl(cx).query.is_empty() {
+            self.text_stage = None;
+            self.text.focused = Some("search".into());
+            self.text.field("search", "", false).select_all();
+            self.text.menu = Some(clipdeck_ui::TextMenu { owner: "search".into(), position: gpui::point(px(330.), px(64.)), editable: true });
+        }
         let c = colors(cx);
         let root = div()
             .id("overlay")
@@ -230,6 +281,7 @@ impl Render for OverlayView {
             .font_family(".SystemUIFont")
             .overflow_hidden()
             .relative();
+        let root = root_handlers(root, cx);
         if self.ctl(cx).privacy_prompt {
             return root.child(privacy_prompt(self.ctl(cx), &c, cx));
         }
@@ -256,7 +308,11 @@ impl Render for OverlayView {
             root = root.child(context_menu(&menu, ctl, &c, cx));
         }
         if let Some(dialog) = ctl.dialog.clone() {
-            root = root.child(self.dialog_view(&dialog, &c, cx));
+            let view = self.dialog_view(&dialog, &c, cx);
+            root = root.child(view);
+        }
+        if let Some(menu) = clipdeck_ui::surface::menu(self, cx) {
+            root = root.child(menu);
         }
         root
     }
@@ -374,7 +430,8 @@ impl OverlayView {
             )
     }
 
-    fn toolbar(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn toolbar(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let field = input(self, "search", "Type to search", cx).flex_1().min_w_0().overflow_hidden().whitespace_nowrap();
         let ctl = self.ctl(cx);
         let query = ctl.query.clone();
         let search = div()
@@ -391,15 +448,7 @@ impl OverlayView {
             .border_color(if query.is_empty() { c.border_subtle } else { c.border_focus })
             .text_size(px(13.))
             .child(div().text_color(c.text_tertiary).child("⌕"))
-            .child(if query.is_empty() {
-                div().text_color(c.text_tertiary).child("Type to search")
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().when(self.replace_query, |d| d.bg(c.accent_soft)).child(query))
-                    .child(div().w(px(1.5)).h(px(16.)).bg(c.accent))
-            });
+            .child(field);
         let chips = div().flex().gap(px(6.)).children(Chip::ALL.into_iter().map(|ch| {
             chip(SharedString::from(format!("chip-{}", ch.id())), ch.label(), ctl.chip == ch, cx)
                 .on_click(move |_, _, cx| with_ctl(cx, |c| c.set_chip(ch)))
@@ -471,6 +520,7 @@ impl OverlayView {
     fn card(&mut self, item: &ClipItem, index: usize, selected: bool, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let accent = c.for_type(item.item_type.as_str());
         let body = self.card_body(item, c, cx);
+        let source = label(self, SharedString::from(format!("src-{}", item.id)), item.source_app.clone().unwrap_or_default(), cx);
         let menu_index = index;
         div()
             .id(SharedString::from(format!("card-{}", item.id)))
@@ -517,7 +567,7 @@ impl OverlayView {
                     .justify_between()
                     .text_size(px(11.))
                     .text_color(c.text_tertiary)
-                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.source_app.clone().unwrap_or_default()))
+                    .child(source.overflow_hidden().whitespace_nowrap())
                     .child(size_label(item)),
             )
             .on_click(move |event, _, cx| {
@@ -554,30 +604,52 @@ impl OverlayView {
             ItemType::Color => {
                 let swatch = crate::logic::parse_color(&item.content)
                     .map(|rgb| gpui::Rgba { r: rgb.r as f32 / 255., g: rgb.g as f32 / 255., b: rgb.b as f32 / 255., a: rgb.a.unwrap_or(1.) as f32 });
+                let value = label(self, SharedString::from(format!("body-{}", item.id)), item.content.trim().to_string(), cx);
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
                     .child(div().h(px(96.)).rounded(px(10.)).border_1().border_color(c.border_subtle).when_some(swatch, |d, s| d.bg(s)))
-                    .child(div().font_family("monospace").text_size(px(13.)).child(item.content.trim().to_string()))
+                    .child(value.font_family("monospace").text_size(px(13.)))
                     .into_any_element()
             }
-            ItemType::Link => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).child(if item.title.is_empty() { item.preview.clone() } else { item.title.clone() }))
-                .child(div().text_size(px(12.)).text_color(c.type_link).child(item.content.chars().take(200).collect::<String>()))
-                .into_any_element(),
-            ItemType::Code => div().font_family("monospace").text_size(px(12.)).child(clip_lines(&item.content, 12)).into_any_element(),
-            ItemType::File => div().text_size(px(13.)).child(clip_lines(&item.content, 8)).into_any_element(),
-            ItemType::Text | ItemType::Html => div().text_size(px(13.)).child(clip_lines(if item.preview.is_empty() { &item.content } else { &item.preview }, 10)).into_any_element(),
+            ItemType::Link => {
+                let title = if item.title.is_empty() { item.preview.clone() } else { item.title.clone() };
+                let title = label(self, SharedString::from(format!("title-{}", item.id)), title, cx);
+                let url = label(self, SharedString::from(format!("body-{}", item.id)), item.content.chars().take(200).collect::<String>(), cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(title.text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM))
+                    .child(url.text_size(px(12.)).text_color(c.type_link))
+                    .into_any_element()
+            }
+            ItemType::Code | ItemType::File | ItemType::Text | ItemType::Html => {
+                let (text, lines) = match item.item_type {
+                    ItemType::Code => (item.content.as_str(), 12),
+                    ItemType::File => (item.content.as_str(), 8),
+                    _ => (if item.preview.is_empty() { item.content.as_str() } else { item.preview.as_str() }, 10),
+                };
+                let owner = SharedString::from(format!("body-{}", item.id));
+                let shown = clip_lines(text, lines);
+                if self.text_stage.as_deref() == Some("card") && self.ctl(cx).items.get(self.ctl(cx).selected).is_some_and(|s| s.id == item.id) {
+                    self.text_stage = None;
+                    let end = clipdeck_ui::clamp_boundary(&shown, 18);
+                    self.text.selection = Some((owner.clone(), shown.clone(), 0, end));
+                    self.text.menu = Some(clipdeck_ui::TextMenu { owner: owner.clone(), position: gpui::point(px(420.), px(170.)), editable: false });
+                }
+                let body = label(self, owner, shown, cx);
+                let body = if item.item_type == ItemType::Code { body.font_family("monospace").text_size(px(12.)) } else { body.text_size(px(13.)) };
+                body.into_any_element()
+            }
         }
     }
 
-    fn dialog_view(&self, dialog: &Dialog, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let field = self.field.clone();
-        let input = |placeholder: &str, cx: &App| {
+    fn dialog_view(&mut self, dialog: &Dialog, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let placeholder = if matches!(dialog, Dialog::Editor { .. }) { "" } else { "Board name" };
+        let mut field = Some(input(self, "dialog", placeholder, cx));
+        let mut input = |_placeholder: &str, _cx: &App| {
             div()
                 .px(px(10.))
                 .py(px(8.))
@@ -586,7 +658,7 @@ impl OverlayView {
                 .border_1()
                 .border_color(c.border_focus)
                 .text_size(px(13.))
-                .child(field.clone().unwrap_or_default().render(true, placeholder, cx))
+                .children(field.take())
         };
         let (title, body, confirm, kind): (&str, AnyElement, &str, ButtonKind) = match dialog {
             Dialog::DeleteClip { preview, skip_next, .. } => {
@@ -971,4 +1043,9 @@ fn privacy_prompt(ctl: &Controller, c: &Colors, cx: &App) -> impl IntoElement + 
                         })),
                 ),
         )
+}
+
+fn dump_text_stage() -> Option<String> {
+    std::env::var_os("CLIPDECK_DUMP_UI")?;
+    std::env::var("CLIPDECK_DUMP_TEXT").ok()
 }

@@ -3,8 +3,10 @@
 
 pub mod controls;
 pub mod keycap;
+pub mod surface;
 pub mod text;
 
 pub use controls::{button, chip, menu_item, menu_separator, segmented, sidebar_item, toggle, ButtonKind};
 pub use keycap::{hint, Keycap};
-pub use text::TextField;
+pub use text::{clamp_boundary, selectable, text_menu_rows, TextField, TextHit, TextMenuRow};
+pub use surface::{TextHost, TextMenu, TextSurface};

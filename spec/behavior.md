@@ -474,6 +474,22 @@ chip is active (default `all`). The filter, the sidebar view and the search
 query combine by AND. The active chip resets to `all` when the overlay is
 shown.
 
+### 13.4 Text selection
+
+All text in inputs (search, dialog fields, settings fields) and the text of
+cards (body, link title and URL, color value, file path, source app) is
+selectable by mouse drag, and in inputs also by Shift+Arrow and primary+A.
+Key routing for selected or focused text is the `text` context of
+`fixtures/keymap.json`; it is tried before the surrounding context, so
+primary+C copies a selection instead of the clip, and unlisted keys fall
+through. A text copy writes only the selected text and does not close the
+overlay. Typing or Backspace in an input replaces the selection.
+A secondary click on text opens the text menu whose rows and enabled state
+are normative in `fixtures/text-menu.json`. Inside a card, the text menu
+opens only when that card holds a non-empty selection; otherwise the card
+menu (§13.1) opens. A single click on a card still selects it, and a
+double-click still copies the card and closes the overlay.
+
 ### 13.3 Other UI rules
 
 - Sidebar rows show item counts for History, Pinned, Paste Stack and each

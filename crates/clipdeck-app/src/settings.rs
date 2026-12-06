@@ -7,7 +7,8 @@ use crate::controller::Controller;
 use clipdeck_core::{Hook, Settings};
 use clipdeck_daemon::events::AppEvent;
 use clipdeck_theme::{colors, Colors};
-use clipdeck_ui::{button, hint, segmented, toggle, ButtonKind, TextField};
+use clipdeck_ui::surface::{input, label, root_handlers};
+use clipdeck_ui::{button, hint, segmented, toggle, ButtonKind, TextHost, TextMenuRow, TextSurface};
 use gpui::{div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, SharedString, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,11 +35,39 @@ impl Section {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Field { ExcludedApp, PlainApp, HookCommand, SyncDir }
 
+impl Field {
+    fn owner(self) -> &'static str {
+        match self {
+            Field::ExcludedApp => "excluded",
+            Field::PlainApp => "plain",
+            Field::HookCommand => "hook",
+            Field::SyncDir => "sync",
+        }
+    }
+
+    fn from_owner(owner: &str) -> Option<Field> {
+        [Field::ExcludedApp, Field::PlainApp, Field::HookCommand, Field::SyncDir].into_iter().find(|f| f.owner() == owner)
+    }
+}
+
+impl TextHost for SettingsView {
+    fn surface(&mut self) -> &mut TextSurface {
+        &mut self.text
+    }
+
+    fn field_changed(&mut self, _owner: &str, _cx: &mut Context<Self>) {}
+
+    fn write_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        with_ctl(cx, |c| c.copy_text(text));
+    }
+}
+
 pub struct SettingsView {
     model: Entity<Model>,
     focus: FocusHandle,
     section: Section,
-    editing: Option<(Field, TextField)>,
+    /// Settings inputs and their selection (§13.4).
+    text: TextSurface,
     hook_event: String,
     recording: bool,
     _subscriptions: Vec<gpui::Subscription>,
@@ -86,7 +115,7 @@ impl SettingsView {
             .and_then(|_| std::env::var("CLIPDECK_DUMP_SECTION").ok())
             .and_then(|name| Section::ALL.into_iter().find(|s| s.label().eq_ignore_ascii_case(&name)))
             .unwrap_or(Section::General);
-        Self { model, focus: cx.focus_handle(), section, editing: None, hook_event: "copy".into(), recording: false, _subscriptions: subscriptions }
+        Self { model, focus: cx.focus_handle(), section, text: TextSurface::default(), hook_event: "copy".into(), recording: false, _subscriptions: subscriptions }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -125,23 +154,43 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if let Some((field, text)) = self.editing.as_mut() {
+        if self.text.menu.is_some() && key == "Escape" {
             cx.stop_propagation();
-            match keystroke.key.as_str() {
-                "escape" => self.editing = None,
-                "enter" => {
-                    let (field, value) = (*field, text.text.trim().to_string());
-                    self.editing = None;
-                    self.commit_field(field, value, cx);
+            self.text.menu = None;
+            cx.notify();
+            return;
+        }
+        if let Some((owner, _)) = self.text.focused_field() {
+            cx.stop_propagation();
+            let primary = if cfg!(target_os = "macos") { keystroke.modifiers.platform } else { keystroke.modifiers.control };
+            let text_mods = crate::logic::Mods { primary, shift: keystroke.modifiers.shift };
+            use crate::logic::KeyAction as A;
+            let row = match crate::logic::route_key(crate::logic::KeyContext::Text, &key, text_mods) {
+                Some(A::CopySelection) => Some(TextMenuRow::Copy),
+                Some(A::CutSelection) => Some(TextMenuRow::Cut),
+                Some(A::Paste) => Some(TextMenuRow::Paste),
+                Some(A::SelectAll) => Some(TextMenuRow::SelectAll),
+                _ => None,
+            };
+            if let Some(row) = row {
+                clipdeck_ui::surface::apply_action(self, row, cx);
+                return;
+            }
+            match key.as_str() {
+                "Escape" => self.text.focused = None,
+                "Enter" => {
+                    let value = self.text.fields.get(&owner).map(|f| f.text.trim().to_string()).unwrap_or_default();
+                    self.text.focused = None;
+                    if let Some(field) = Field::from_owner(&owner) {
+                        if field != Field::SyncDir {
+                            self.text.fields.remove(&owner);
+                        }
+                        self.commit_field(field, value, cx);
+                    }
                 }
                 _ => {
-                    let primary = if cfg!(target_os = "macos") { keystroke.modifiers.platform } else { keystroke.modifiers.control };
-                    if primary && keystroke.key == "v" {
-                        if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                            text.insert(&clip);
-                        }
-                    } else {
-                        text.handle(keystroke);
+                    if let Some(f) = self.text.fields.get_mut(&owner) {
+                        f.handle(keystroke);
                     }
                 }
             }
@@ -165,28 +214,25 @@ impl SettingsView {
         });
     }
 
-    fn input(&self, id: &'static str, field: Field, initial: &str, placeholder: &str, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let active = self.editing.as_ref().filter(|(f, _)| *f == field).map(|(_, t)| t.clone());
-        let initial = initial.to_string();
+    fn input(&mut self, id: &'static str, field: Field, initial: &str, placeholder: &str, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let owner = field.owner();
+        let focused = self.text.focused.as_deref() == Some(owner);
+        if !focused {
+            self.text.sync_field(owner, initial, false);
+        }
+        let inner = input(self, owner, placeholder, cx).overflow_hidden().whitespace_nowrap();
         div()
             .id(id)
             .flex_1()
+            .min_w_0()
             .px(px(10.))
             .py(px(6.))
             .rounded(px(6.))
             .bg(c.editor)
             .border_1()
-            .border_color(if active.is_some() { c.border_focus } else { c.border_control })
+            .border_color(if focused { c.border_focus } else { c.border_control })
             .text_size(px(13.))
-            .cursor_text()
-            .child(match &active {
-                Some(t) => t.render(true, placeholder, cx),
-                None => TextField::new(initial.clone(), false).render(false, placeholder, cx),
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.editing = Some((field, TextField::new(initial.clone(), false)));
-                cx.notify();
-            }))
+            .child(inner)
     }
 }
 
@@ -272,7 +318,8 @@ impl Render for SettingsView {
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
-                        this.editing = None;
+                        this.text.focused = None;
+                        this.text.menu = None;
                         this.recording = false;
                         cx.notify();
                     }))
@@ -296,7 +343,9 @@ impl Render for SettingsView {
             .child(button("settings-save", "Save", ButtonKind::Primary, cx).when(!dirty, |b| b.opacity(0.5)).when(dirty, |b| {
                 b.on_click(|_, _, cx| with_ctl(cx, |c| c.settings_save()))
             }));
-        div()
+        self.text.begin_frame();
+        let menu = clipdeck_ui::surface::menu(self, cx);
+        let root = div()
             .id("settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -323,7 +372,8 @@ impl Render for SettingsView {
                             .child(body),
                     )
                     .child(footer),
-            )
+            );
+        root_handlers(root, cx).children(menu)
     }
 }
 
@@ -535,7 +585,10 @@ impl SettingsView {
                 .gap(px(8.))
                 .child(div().text_size(px(15.)).child(format!("ClipDeck {}", clipdeck_daemon::VERSION)))
                 .child(div().text_size(px(12.)).text_color(c.text_secondary).child("A clipboard manager for Linux, macOS and Windows. MIT licensed."))
-                .child(div().text_size(px(12.)).text_color(c.text_secondary).child(format!("Profile: {}", ctl.app.profile_path().display())))
+                .child({
+                    let path = format!("Profile: {}", ctl.app.profile_path().display());
+                    div().text_size(px(12.)).text_color(c.text_secondary).child(label(self, "about-profile".into(), path, cx))
+                })
                 .child(button("source", "Source code", ButtonKind::Secondary, cx).w(px(140.)).on_click(|_, _, _| {
                     clipdeck_daemon::platform::open_url("https://github.com/mhosseinab/clipdeck").ok();
                 }))

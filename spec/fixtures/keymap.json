@@ -33,6 +33,14 @@
     { "id": "editor-primary-enter", "context": "editor", "key": "Enter", "mods": ["primary"], "expected": "editorSave" },
     { "id": "editor-escape", "context": "editor", "key": "Escape", "mods": [], "expected": "editorCancel" },
     { "id": "settings-escape", "context": "settings", "key": "Escape", "mods": [], "expected": "settingsBack" },
-    { "id": "recording-escape", "context": "recording", "key": "Escape", "mods": [], "expected": "recordCancel", "note": "Escape cancels recording first" }
+    { "id": "recording-escape", "context": "recording", "key": "Escape", "mods": [], "expected": "recordCancel", "note": "Escape cancels recording first" },
+    { "id": "text-copy", "context": "text", "key": "KeyC", "mods": ["primary"], "expected": "copySelection", "note": "text context applies while an input is focused or text is selected; it is tried before the outer context" },
+    { "id": "text-cut", "context": "text", "key": "KeyX", "mods": ["primary"], "expected": "cutSelection" },
+    { "id": "text-paste", "context": "text", "key": "KeyV", "mods": ["primary"], "expected": "paste" },
+    { "id": "text-select-all", "context": "text", "key": "KeyA", "mods": ["primary"], "expected": "selectAll" },
+    { "id": "text-extend-left", "context": "text", "key": "ArrowLeft", "mods": ["shift"], "expected": "extendLeft" },
+    { "id": "text-extend-right", "context": "text", "key": "ArrowRight", "mods": ["shift"], "expected": "extendRight" },
+    { "id": "text-menu-key", "context": "text", "key": "ContextMenu", "mods": [], "expected": "openTextMenu" },
+    { "id": "text-unlisted-falls-through", "context": "text", "key": "Enter", "mods": [], "expected": "ignore", "note": "ignore means the outer context handles the key" }
   ]
 }

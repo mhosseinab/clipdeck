@@ -140,8 +140,8 @@ The multiplatform app lives in `crates/` (see `docs/gpui-refactor-plan.md` §9);
 `apps/linux` is the legacy winit app kept until parity. Run tests with
 `cargo test --workspace` at the repo root. For frame QA without input injection,
 run under `Xvfb` with `mesa-vulkan-drivers` (lavapipe), set `CLIPDECK_DUMP_UI`
-and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION`, then
-capture the X root window.
+and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION` (`CLIPDECK_DUMP_TEXT=search|card` stages a
+text selection with its menu), then capture the X root window.
 
 ## Build, test, verify
 

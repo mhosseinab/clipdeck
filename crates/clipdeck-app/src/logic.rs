@@ -5,7 +5,7 @@ use clipdeck_core::ItemType;
 
 /// Where a key press is routed (behavior.md §13, spec/fixtures/keymap.json).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyContext { Strip, Menu, Dialog, Editor, Settings, Recording }
+pub enum KeyContext { Strip, Menu, Dialog, Editor, Settings, Recording, Text }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
@@ -14,6 +14,7 @@ pub enum KeyAction {
     MenuNext, MenuPrev, SubmenuOpen, SubmenuClose, MenuActivate, MenuClose,
     DialogCancel, DialogConfirm, InsertNewline, EditorSave, EditorCancel,
     SettingsBack, RecordCancel,
+    CopySelection, CutSelection, Paste, SelectAll, ExtendLeft, ExtendRight, OpenTextMenu,
 }
 
 /// A key in the fixture's DOM-style naming (`KeyP`, `ArrowLeft`, `F10`).
@@ -66,6 +67,16 @@ pub fn route_key(context: KeyContext, key: &str, mods: Mods) -> Option<KeyAction
             "Enter" if mods.primary => EditorSave,
             "Enter" => InsertNewline,
             "Escape" => EditorCancel,
+            _ => return None,
+        },
+        KeyContext::Text => match key {
+            "KeyC" if mods.primary => CopySelection,
+            "KeyX" if mods.primary => CutSelection,
+            "KeyV" if mods.primary => Paste,
+            "KeyA" if mods.primary => SelectAll,
+            "ArrowLeft" if mods.shift && !mods.primary => ExtendLeft,
+            "ArrowRight" if mods.shift && !mods.primary => ExtendRight,
+            "ContextMenu" if !mods.primary => OpenTextMenu,
             _ => return None,
         },
         KeyContext::Settings => match key { "Escape" => SettingsBack, _ => return None },
@@ -283,13 +294,15 @@ mod tests {
                 "editor" => KeyContext::Editor,
                 "settings" => KeyContext::Settings,
                 "recording" => KeyContext::Recording,
+                "text" => KeyContext::Text,
                 other => panic!("unknown context {other}"),
             };
             let mods: Vec<&str> = case["mods"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
             let mods = Mods { primary: mods.contains(&"primary"), shift: mods.contains(&"shift") };
             let action = route_key(context, case["key"].as_str().unwrap(), mods);
             let expected = case["expected"].as_str().unwrap();
-            assert_eq!(format!("{action:?}").to_lowercase(), format!("Some({expected})").to_lowercase(), "{}", case["id"]);
+            let want = if expected == "ignore" { "None".to_string() } else { format!("Some({expected})") };
+            assert_eq!(format!("{action:?}").to_lowercase(), want.to_lowercase(), "{}", case["id"]);
         }
     }
 

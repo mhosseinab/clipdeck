@@ -1,58 +1,131 @@
-//! Minimal text field model: a string and a caret, edited from keystrokes.
-//! No IME composition (documented limitation); paste comes from the caller.
-use clipdeck_theme::colors;
-use gpui::{div, prelude::*, px, App, Div, Keystroke};
+//! Text editing and selection (behavior.md §13.4).
+//!
+//! `TextField` is an editable string with an anchor and a caret (byte
+//! offsets on char boundaries). `selectable` renders any text, editable or
+//! not, with a selection highlight and an optional caret, and records its
+//! layout in a `TextHit` so mouse positions map back to byte offsets.
+//! No IME composition (documented limitation).
+
+use clipdeck_theme::Colors;
+use gpui::{
+    canvas, div, fill, point, prelude::*, px, size, Bounds, HighlightStyle, Keystroke, Pixels, Point,
+    SharedString, Stateful, StyledText, TextLayout,
+};
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextField {
     pub text: String,
-    /// Caret as a char index.
+    /// Selection start that stays put while extending (byte offset).
+    pub anchor: usize,
+    /// Moving end of the selection and caret position (byte offset).
     pub caret: usize,
     pub multiline: bool,
+}
+
+fn prev_boundary(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map(|(b, _)| b).unwrap_or(0)
+}
+
+fn next_boundary(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
+}
+
+/// Clamps a byte offset to the nearest char boundary at or before it.
+pub fn clamp_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 impl TextField {
     pub fn new(text: impl Into<String>, multiline: bool) -> Self {
         let text = text.into();
-        let caret = text.chars().count();
-        Self { text, caret, multiline }
+        let end = text.len();
+        Self { text, anchor: end, caret: end, multiline }
     }
 
-    fn byte(&self, char_index: usize) -> usize {
-        self.text.char_indices().nth(char_index).map(|(b, _)| b).unwrap_or(self.text.len())
+    pub fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.caret
+    }
+
+    pub fn selected_text(&self) -> &str {
+        &self.text[self.selection()]
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.anchor = 0;
+        self.caret = 0;
+    }
+
+    /// Places the caret; `extend` keeps the anchor (Shift or drag).
+    pub fn set_caret(&mut self, index: usize, extend: bool) {
+        self.caret = clamp_boundary(&self.text, index);
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    /// Replaces the selection (or inserts at the caret).
     pub fn insert(&mut self, s: &str) {
         let s: String = if self.multiline { s.replace("\r\n", "\n") } else { s.replace(['\r', '\n'], " ") };
-        let at = self.byte(self.caret);
-        self.text.insert_str(at, &s);
-        self.caret += s.chars().count();
+        let range = self.selection();
+        self.text.replace_range(range.clone(), &s);
+        self.caret = range.start + s.len();
+        self.anchor = self.caret;
+    }
+
+    /// Removes and returns the selection.
+    pub fn cut(&mut self) -> String {
+        let taken = self.selected_text().to_owned();
+        self.insert("");
+        taken
     }
 
     /// Applies an editing keystroke; returns false when it is not an edit key.
+    /// Clipboard shortcuts are routed by the caller (keymap `text` context).
     pub fn handle(&mut self, keystroke: &Keystroke) -> bool {
         let m = &keystroke.modifiers;
         if m.control || m.platform || m.alt {
             return false;
         }
-        let len = self.text.chars().count();
+        let extend = m.shift;
         match keystroke.key.as_str() {
-            "left" => self.caret = self.caret.saturating_sub(1),
-            "right" => self.caret = (self.caret + 1).min(len),
-            "home" => self.caret = self.line_start(),
-            "end" => self.caret = self.line_end(),
+            "left" => {
+                let to = if self.has_selection() && !extend { self.selection().start } else { prev_boundary(&self.text, self.caret) };
+                self.set_caret(to, extend);
+            }
+            "right" => {
+                let to = if self.has_selection() && !extend { self.selection().end } else { next_boundary(&self.text, self.caret) };
+                self.set_caret(to, extend);
+            }
+            "home" => self.set_caret(self.line_start(), extend),
+            "end" => self.set_caret(self.line_end(), extend),
             "backspace" => {
-                if self.caret > 0 {
-                    let (a, b) = (self.byte(self.caret - 1), self.byte(self.caret));
-                    self.text.replace_range(a..b, "");
-                    self.caret -= 1;
+                if !self.has_selection() {
+                    self.anchor = prev_boundary(&self.text, self.caret);
                 }
+                self.insert("");
             }
             "delete" => {
-                if self.caret < len {
-                    let (a, b) = (self.byte(self.caret), self.byte(self.caret + 1));
-                    self.text.replace_range(a..b, "");
+                if !self.has_selection() {
+                    self.anchor = next_boundary(&self.text, self.caret);
                 }
+                self.insert("");
             }
             "enter" if self.multiline => self.insert("\n"),
             _ => match &keystroke.key_char {
@@ -64,70 +137,213 @@ impl TextField {
     }
 
     fn line_start(&self) -> usize {
-        let before: Vec<char> = self.text.chars().take(self.caret).collect();
-        before.iter().rposition(|c| *c == '\n').map(|i| i + 1).unwrap_or(0)
+        self.text[..self.caret].rfind('\n').map(|i| i + 1).unwrap_or(0)
     }
 
     fn line_end(&self) -> usize {
-        self.caret + self.text.chars().skip(self.caret).take_while(|c| *c != '\n').count()
+        self.text[self.caret..].find('\n').map(|i| self.caret + i).unwrap_or(self.text.len())
+    }
+}
+
+/// Text menu row (spec/fixtures/text-menu.json).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextMenuRow {
+    Cut,
+    Copy,
+    Paste,
+    Sep,
+    SelectAll,
+    Clear,
+}
+
+impl TextMenuRow {
+    pub fn id(self) -> &'static str {
+        match self {
+            TextMenuRow::Cut => "cut",
+            TextMenuRow::Copy => "copy",
+            TextMenuRow::Paste => "paste",
+            TextMenuRow::Sep => "sep",
+            TextMenuRow::SelectAll => "selectAll",
+            TextMenuRow::Clear => "clear",
+        }
     }
 
-    /// Renders the text with a caret bar; each line is its own row.
-    pub fn render(&self, focused: bool, placeholder: &str, cx: &App) -> Div {
-        let c = colors(cx);
-        if self.text.is_empty() && !focused {
-            return div().text_color(c.text_tertiary).child(placeholder.to_string());
+    pub fn label(self) -> &'static str {
+        match self {
+            TextMenuRow::Cut => "Cut",
+            TextMenuRow::Copy => "Copy",
+            TextMenuRow::Paste => "Paste",
+            TextMenuRow::Sep => "",
+            TextMenuRow::SelectAll => "Select all",
+            TextMenuRow::Clear => "Clear",
         }
-        let mut rows = div().flex().flex_col();
-        let mut index = 0;
-        for line in self.text.split('\n') {
-            let n = line.chars().count();
-            let mut row = div().flex().min_h(px(18.)).whitespace_nowrap();
-            if focused && (index..=index + n).contains(&self.caret) {
-                let split = self.caret - index;
-                let (a, b): (String, String) = (line.chars().take(split).collect(), line.chars().skip(split).collect());
-                row = row.child(a).child(div().w(px(1.5)).h(px(16.)).bg(c.accent)).child(b);
-            } else {
-                row = row.child(line.to_string());
-            }
-            rows = rows.child(row);
-            index += n + 1;
-        }
-        rows
     }
+}
+
+/// Rows and their enabled state for an editable or read-only text.
+pub fn text_menu_rows(editable: bool, text_len: usize, selection: Range<usize>, clipboard_has_text: bool) -> Vec<(TextMenuRow, bool)> {
+    let selected = !selection.is_empty();
+    let has_text = text_len > 0;
+    if editable {
+        vec![
+            (TextMenuRow::Cut, selected),
+            (TextMenuRow::Copy, selected),
+            (TextMenuRow::Paste, clipboard_has_text),
+            (TextMenuRow::Sep, true),
+            (TextMenuRow::SelectAll, has_text),
+            (TextMenuRow::Clear, has_text),
+        ]
+    } else {
+        vec![(TextMenuRow::Copy, selected), (TextMenuRow::SelectAll, has_text)]
+    }
+}
+
+/// Layout handle of a rendered text, for mapping mouse positions to offsets.
+#[derive(Clone, Default)]
+pub struct TextHit {
+    layout: TextLayout,
+    painted: Rc<Cell<bool>>,
+}
+
+impl TextHit {
+    /// Byte offset under a window position, or None before the first paint.
+    pub fn index_at(&self, position: Point<Pixels>) -> Option<usize> {
+        if !self.painted.get() {
+            return None;
+        }
+        Some(match self.layout.index_for_position(position) {
+            Ok(i) | Err(i) => i,
+        })
+    }
+}
+
+/// Renders `text` with a selection highlight and an optional caret. The
+/// returned element has id `id`; callers attach mouse handlers to it and use
+/// the `TextHit` to resolve positions.
+pub fn selectable(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<SharedString>,
+    selection: Range<usize>,
+    caret: Option<usize>,
+    colors: &Colors,
+) -> (Stateful<gpui::Div>, TextHit) {
+    let text: SharedString = text.into();
+    let selection = clamp_boundary(&text, selection.start)..clamp_boundary(&text, selection.end);
+    let styled = if selection.is_empty() {
+        StyledText::new(text.clone())
+    } else {
+        StyledText::new(text.clone()).with_highlights([(
+            selection,
+            HighlightStyle { background_color: Some(colors.accent.opacity(0.35)), ..Default::default() },
+        )])
+    };
+    let hit = TextHit { layout: styled.layout().clone(), painted: Rc::new(Cell::new(false)) };
+    let marker = hit.clone();
+    let caret_color = colors.accent;
+    let overlay = canvas(
+        |_, _, _| {},
+        move |_bounds: Bounds<Pixels>, _, window, _| {
+            marker.painted.set(true);
+            if let Some(index) = caret {
+                let line_height = marker.layout.line_height();
+                let origin = marker.layout.position_for_index(index).unwrap_or_else(|| marker.layout.bounds().origin);
+                window.paint_quad(fill(Bounds::new(point(origin.x, origin.y), size(px(1.5), line_height)), caret_color));
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    let element = div()
+        .id(id.into())
+        .relative()
+        .cursor_text()
+        .child(styled)
+        .child(overlay);
+    (element, hit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
-    fn key(k: &str, ch: Option<&str>) -> Keystroke {
-        Keystroke { key: k.into(), key_char: ch.map(Into::into), ..Default::default() }
+    fn key(k: &str, ch: Option<&str>, shift: bool) -> Keystroke {
+        Keystroke {
+            key: k.into(),
+            key_char: ch.map(Into::into),
+            modifiers: gpui::Modifiers { shift, ..Default::default() },
+            ..Default::default()
+        }
     }
 
     #[test]
     fn edits_at_the_caret_with_unicode() {
         let mut f = TextField::new("héllo", false);
-        f.handle(&key("left", None));
-        f.handle(&key("left", None));
-        f.handle(&key("backspace", None));
-        f.handle(&key("x", Some("x")));
+        f.handle(&key("left", None, false));
+        f.handle(&key("left", None, false));
+        f.handle(&key("backspace", None, false));
+        f.handle(&key("x", Some("x"), false));
         assert_eq!(f.text, "héxlo");
-        f.handle(&key("enter", None));
+        f.handle(&key("enter", None, false));
         assert_eq!(f.text, "héxlo", "single-line ignores enter");
         f.insert("a\nb");
         assert_eq!(f.text, "héxa blo");
     }
 
     #[test]
+    fn shift_arrows_select_and_typing_replaces_the_selection() {
+        let mut f = TextField::new("héllo", false);
+        f.handle(&key("left", None, true));
+        f.handle(&key("left", None, true));
+        assert_eq!(f.selected_text(), "lo");
+        f.handle(&key("z", Some("z"), false));
+        assert_eq!(f.text, "hélz");
+        f.select_all();
+        assert_eq!(f.cut(), "hélz");
+        assert!(f.text.is_empty());
+    }
+
+    #[test]
+    fn backspace_deletes_selection_and_plain_left_collapses_it() {
+        let mut f = TextField::new("abcdef", false);
+        f.set_caret(1, false);
+        f.set_caret(4, true);
+        f.handle(&key("left", None, false));
+        assert_eq!((f.anchor, f.caret), (1, 1));
+        f.set_caret(3, true);
+        f.handle(&key("backspace", None, false));
+        assert_eq!(f.text, "adef");
+    }
+
+    #[test]
     fn multiline_home_end_and_delete() {
         let mut f = TextField::new("ab\ncd", true);
-        f.handle(&key("home", None));
+        f.handle(&key("home", None, false));
         assert_eq!(f.caret, 3);
-        f.handle(&key("delete", None));
+        f.handle(&key("delete", None, false));
         assert_eq!(f.text, "ab\nd");
-        f.handle(&key("enter", None));
+        f.handle(&key("enter", None, false));
         assert_eq!(f.text, "ab\n\nd");
         assert!(!f.handle(&Keystroke { key: "c".into(), modifiers: gpui::Modifiers::control(), ..Default::default() }));
+    }
+
+    #[test]
+    fn caret_clamps_inside_multibyte_chars() {
+        let mut f = TextField::new("é", false);
+        f.set_caret(1, false);
+        assert_eq!(f.caret, 0);
+    }
+
+    #[test]
+    fn text_menu_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/fixtures/text-menu.json");
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in data["cases"].as_array().unwrap() {
+            let sel = case["selection"].as_array().unwrap();
+            let range = sel[0].as_u64().unwrap() as usize..sel[1].as_u64().unwrap() as usize;
+            let rows = text_menu_rows(case["kind"] == "input", case["textLen"].as_u64().unwrap() as usize, range, case["clipboard"].as_bool().unwrap());
+            let got: Vec<Value> = rows.iter().map(|(r, on)| serde_json::json!([r.id(), on])).collect();
+            assert_eq!(Value::Array(got), case["expected"], "{}", case["id"]);
+        }
     }
 }

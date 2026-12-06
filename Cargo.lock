@@ -972,6 +972,7 @@ version = "3.0.0-alpha.1"
 dependencies = [
  "clipdeck-theme",
  "gpui",
+ "serde_json",
 ]
 
 [[package]]

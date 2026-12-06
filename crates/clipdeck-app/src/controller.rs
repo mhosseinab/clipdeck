@@ -874,6 +874,13 @@ impl Controller {
         }
     }
 
+    /// Copies selected text (behavior.md §13.4): clipboard only, overlay stays.
+    pub fn copy_text(&mut self, text: String) {
+        if !text.is_empty() {
+            self.run_effects(text_write(text));
+        }
+    }
+
     /// Settings → Storage export (plaintext JSON, behavior.md §9).
     pub fn export_to(&mut self, path: &std::path::Path) {
         self.notice = Some(match clipdeck_daemon::profile::export_state(&self.app, path) {
