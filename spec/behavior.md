@@ -524,3 +524,28 @@ failed loads. Cache validity follows the image key, target size and file
 revision, not unrelated store changes. Thumbnail decoding skips PNG data over
 32 MiB, images over 16 MiPixels, and filenames over 255 bytes. These limits
 affect previews only; the original image remains available to copy.
+
+## 14. Platform file security
+
+The profile directory, its database, images, policy file, lock file and
+control endpoint are private to the user who runs ClipDeck. Every check
+fails closed: an error aborts start-up or the operation, never weakens it.
+
+- **Linux and macOS:** directories 0700, files 0600 from creation, owner uid
+  equal to the effective uid (`geteuid`), no group/other write on the
+  profile, symlinks rejected and images opened with a device+inode check.
+- **Windows:** the profile directory gets an explicit, protected DACL with a
+  single entry, the current user's SID with full control, inherited by every
+  file and subdirectory; inherited ACEs (including SYSTEM and
+  Administrators) are removed. It is re-applied at every start and before the
+  control endpoint is created, which fails unless the user owns the folder.
+  Files are opened with `FILE_FLAG_OPEN_REPARSE_POINT` and rejected if they
+  are links. The control channel is an AF_UNIX socket (Windows 10 1803+)
+  at `<profile>\.ipc\control.sock`, inside that directory.
+- **Default profile:** Linux `$XDG_DATA_HOME/clipdeck` (else
+  `~/.local/share/clipdeck`), macOS `~/Library/Application Support/ClipDeck`,
+  Windows `%APPDATA%\ClipDeck`. `CLIPDECK_USER_DATA` overrides all three.
+- **Packages need no runtime installs:** Windows links the C runtime
+  statically and its release job fails if the exe imports a DLL that is
+  neither part of Windows nor shipped beside it; OpenSSL and SQLCipher are
+  compiled in on every platform.

@@ -939,6 +939,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -951,9 +952,11 @@ dependencies = [
  "futures",
  "global-hotkey",
  "keyring",
+ "libc",
  "png 0.17.16",
  "serde_json",
  "sha2 0.10.9",
+ "uds_windows",
  "x11-dl",
 ]
 

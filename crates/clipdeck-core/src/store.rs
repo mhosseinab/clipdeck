@@ -256,10 +256,8 @@ impl Store {
     ) -> rusqlite::Result<Self> {
         std::fs::create_dir_all(user_data.join("images"))
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let io_error = |error: io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
-        std::fs::set_permissions(user_data, std::fs::Permissions::from_mode(0o700))
-            .map_err(io_error)?;
+        crate::fsec::restrict_dir(user_data).map_err(io_error)?;
         let file = user_data.join(NATIVE_FILE);
         if let Ok(metadata) = std::fs::symlink_metadata(&file) {
             if !metadata.is_file() {
@@ -269,16 +267,12 @@ impl Store {
                 )));
             }
         }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&file)
-            .map_err(io_error)?;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-            .map_err(io_error)?;
+        crate::fsec::private_options(
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false),
+        )
+        .open(&file)
+        .map_err(io_error)?;
+        crate::fsec::restrict_file(&file).map_err(io_error)?;
         let conn = crypto::open_connection(
             &file,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -366,7 +360,6 @@ impl Store {
         crypto::read_image(&self.image_path(name)?, self.key.as_ref()).ok()
     }
     pub fn image_info(&self, name: &str) -> Option<(u64, u64)> {
-        use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(self.image_path(name)?).ok()?;
         let stamp = metadata
             .modified()
@@ -374,7 +367,7 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_nanos() as u64;
-        Some((metadata.len(), stamp ^ metadata.ino().rotate_left(32)))
+        Some((metadata.len(), stamp ^ crate::fsec::file_key(&metadata).rotate_left(32)))
     }
     pub fn put_image(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.write_image(name, bytes.to_vec())

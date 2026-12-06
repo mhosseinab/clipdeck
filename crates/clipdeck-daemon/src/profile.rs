@@ -1,18 +1,37 @@
 //! Profile location, single-instance lock, private control socket and CLI
-//! export/import. Moved from the legacy Linux `main.rs` unchanged in
-//! behavior; Unix-only (Windows uses a named pipe, see `ipc_windows`).
+//! export/import. Unix: modes 0700/0600 and uid checks. Windows: the
+//! profile gets a protected owner-only DACL (`clipdeck_core::fsec`) and the
+//! control channel is an AF_UNIX socket (Windows 10 1803+) inside it.
 
 use crate::events::{AppEvent, EventLoopProxy};
 use crate::state::AppState;
 use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
+use clipdeck_core::fsec;
 use std::time::Duration;
 
 const MAX_CONTROL_BYTES: u64 = 32;
 
 pub fn user_data() -> PathBuf {
+    if cfg!(windows) {
+        if let Some(path) = std::env::var_os("CLIPDECK_USER_DATA") {
+            return PathBuf::from(path);
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return appdata.join("ClipDeck");
+        }
+    }
+    if cfg!(target_os = "macos") && std::env::var_os("CLIPDECK_USER_DATA").is_none() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return home.join("Library").join("Application Support").join("ClipDeck");
+        }
+    }
     profile_directory(std::env::var_os("CLIPDECK_USER_DATA"),
         std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
@@ -64,7 +83,7 @@ fn export_destination(profile: &Path, path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     match std::fs::symlink_metadata(&destination) {
-        Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => return Err(invalid()),
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() || link_count(&metadata) > 1 => return Err(invalid()),
         Ok(_) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => return Err(error),
@@ -78,7 +97,7 @@ fn write_export_atomically(
 ) -> std::io::Result<()> {
     let parent = destination.parent().expect("validated export parent");
     let temporary = parent.join(format!(".export-{}.tmp", clipdeck_core::store::uuid_v4ish()));
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+    let file = fsec::private_options(std::fs::OpenOptions::new().write(true).create_new(true))
         .open(&temporary)?;
     let result = (|| {
         let mut output = std::io::BufWriter::new(file);
@@ -86,7 +105,7 @@ fn write_export_atomically(
         output.flush()?;
         output.get_ref().sync_all()?;
         std::fs::rename(&temporary, destination)?;
-        std::fs::File::open(parent)?.sync_all()
+        fsec::sync_dir(parent)
     })();
     let _ = std::fs::remove_file(temporary);
     result
@@ -111,28 +130,60 @@ pub fn send_command(cmd: &str) -> std::io::Result<()> {
     stream.write_all(cmd.as_bytes())
 }
 
-fn current_uid() -> std::io::Result<u32> {
-    // Linux procfs reports the owner of this process without an external command
-    // or trusting a user-provided UID environment variable.
-    Ok(std::fs::metadata("/proc/self")?.uid())
+/// Hard links to an export target (Unix); Windows std cannot read the count.
+fn link_count(metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        metadata.nlink()
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        1
+    }
 }
 
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn denied(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)
+}
+
+/// A real (not linked) directory owned by this user and not writable by others.
 fn owned_directory(path: &Path) -> std::io::Result<std::fs::Metadata> {
     let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || metadata.uid() != current_uid()? || metadata.mode() & 0o022 != 0 {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-            format!("{} must be an owned directory, not writable by other users", path.display())));
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(denied(format!("{} must be a real directory", path.display())));
+    }
+    #[cfg(unix)]
+    if metadata.uid() != current_uid() || metadata.mode() & 0o022 != 0 {
+        return Err(denied(format!("{} must be an owned directory, not writable by other users", path.display())));
     }
     Ok(metadata)
 }
 
+/// Unix: verifies 0700. Windows: (re)applies the protected owner-only DACL,
+/// which fails closed if this user cannot set it (i.e. does not own it).
 fn verify_private_directory(path: &Path) -> std::io::Result<()> {
     let metadata = owned_directory(path)?;
-    if metadata.mode() & 0o077 != 0 {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-            format!("{} must have owner-only permissions (0700)", path.display())));
+    #[cfg(windows)]
+    fsec::restrict_dir(path)?;
+    if !fsec::is_owner_only(&metadata) {
+        return Err(denied(format!("{} must have owner-only permissions (0700)", path.display())));
     }
     Ok(())
+}
+
+fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
 }
 
 pub fn control_socket_path(data: &Path) -> std::io::Result<PathBuf> {
@@ -144,7 +195,7 @@ pub fn control_socket_path(data: &Path) -> std::io::Result<PathBuf> {
 pub fn prepare_control_socket(data: &Path) -> std::io::Result<PathBuf> {
     let socket = control_socket_path(data)?;
     let directory = socket.parent().expect("control socket parent");
-    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+    match create_private_dir(directory, false) {
         Ok(()) => {},
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
         Err(error) => return Err(error),
@@ -154,24 +205,31 @@ pub fn prepare_control_socket(data: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn lock_profile(data: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data)?;
+    create_private_dir(data, true)?;
     let profile = data.canonicalize()?;
     let metadata = std::fs::symlink_metadata(&profile)?;
-    if !metadata.is_dir() || metadata.uid() != current_uid()? {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-            "profile must be a directory owned by the current user"));
+    #[cfg(unix)]
+    let foreign = metadata.uid() != current_uid();
+    #[cfg(windows)]
+    let foreign = false; // restrict_dir below fails unless we own it
+    if !metadata.is_dir() || foreign {
+        return Err(denied("profile must be a directory owned by the current user".into()));
     }
     // Earlier versions inherited umask (commonly 0002), allowing group writes.
     // Seal only this app-owned profile before creating its private endpoint.
-    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
+    fsec::restrict_dir(&profile)?;
     let path = profile.join("instance.lock");
     if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-        if !metadata.is_file() || metadata.uid() != current_uid()? {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid profile lock file"));
+        #[cfg(unix)]
+        let foreign = metadata.uid() != current_uid();
+        #[cfg(windows)]
+        let foreign = false;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || foreign {
+            return Err(denied("invalid profile lock file".into()));
         }
     }
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false)
-        .read(true).write(true).mode(0o600).open(path)?;
+    let lock = fsec::private_options(std::fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true)).open(path)?;
     lock.try_lock().map_err(std::io::Error::from)?;
     // Keep this descriptor alive for every operation that can write the store.
     // Never unlink the lock file: that would allow locking a different inode.
@@ -183,7 +241,7 @@ pub fn lock_profile(data: &Path) -> std::io::Result<std::fs::File> {
 pub fn bind_control_listener(path: &Path) -> std::io::Result<UnixListener> {
     let bind = || -> std::io::Result<UnixListener> {
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        fsec::restrict_file(path)?;
         Ok(listener)
     };
     match bind() {
@@ -193,9 +251,14 @@ pub fn bind_control_listener(path: &Path) -> std::io::Result<UnixListener> {
                 return Err(error);
             }
             let metadata = std::fs::symlink_metadata(path)?;
-            if !metadata.file_type().is_socket() || metadata.uid() != current_uid()? {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                    "refusing to remove a non-socket or foreign control endpoint"));
+            #[cfg(unix)]
+            let foreign = !metadata.file_type().is_socket() || metadata.uid() != current_uid();
+            // Windows: the endpoint lives in the owner-only .ipc directory
+            // verified above; anything there that is not a directory is ours.
+            #[cfg(windows)]
+            let foreign = metadata.is_dir();
+            if foreign {
+                return Err(denied("refusing to remove a non-socket or foreign control endpoint".into()));
             }
             std::fs::remove_file(path)?;
             bind()
@@ -261,6 +324,8 @@ pub fn prefer_x11(force: Option<bool>, wayland: bool, display: bool, desktop: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn export_rejects_native_profile_paths_without_changing_them() {
@@ -274,6 +339,7 @@ mod tests {
         std::fs::remove_dir_all(profile).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn export_paths_resolve_aliases_and_protect_all_reserved_locations() {
         let profile = std::env::temp_dir().join(format!("clipdeck-export-paths-{}", clipdeck_core::store::uuid_v4ish()));
@@ -301,6 +367,7 @@ mod tests {
         std::fs::remove_dir_all(profile).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn export_atomic_write_preserves_existing_output_on_error_and_sets_private_mode() {
         let directory = std::env::temp_dir().join(format!("clipdeck-export-atomic-{}", clipdeck_core::store::uuid_v4ish()));
@@ -336,6 +403,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn control_socket_is_private_and_profile_scoped() {
         let root = std::env::temp_dir().join(format!("clipdeck-ipc-{}", clipdeck_core::store::uuid_v4ish()));
@@ -357,6 +425,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_ipc_rejects_symlink_and_open_permissions() {
         let root = std::env::temp_dir().join(format!("clipdeck-insecure-ipc-{}", clipdeck_core::store::uuid_v4ish()));
@@ -372,6 +441,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn control_input_is_bounded_and_idle_clients_time_out() {
         let (mut reader, mut writer) = UnixStream::pair().unwrap();

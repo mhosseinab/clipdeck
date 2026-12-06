@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod classify;
 pub mod crypto;
 pub mod derive;
+pub mod fsec;
 pub mod hooks;
 pub mod store;
 pub mod sync;

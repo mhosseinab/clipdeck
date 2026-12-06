@@ -45,6 +45,7 @@ impl TrayView {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn tooltip(&self) -> &'static str {
         if self.locked {
             "ClipDeck — choose storage to start"

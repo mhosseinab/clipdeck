@@ -7,8 +7,12 @@ name: Release
 #
 #   check            tests + contract oracle; publishing requires it
 #   build            release binaries (macOS: arm64 + x86_64, joined with lipo)
-#   package-linux    tarball + .deb per arch
-#   package-windows  zip
+#   package-linux    tarball + .deb per arch (Depends from dpkg-shlibdeps)
+#   package-windows  zip + per-user installer (Inno Setup); static CRT, and a
+#                    DLL audit fails the job if the exe needs anything that is
+#                    neither part of Windows nor shipped in the package
+#   package-msix     Microsoft Store MSIX (workflow artifact; the Store signs
+#                    it). Skipped until the MSIX_* repository variables exist
 #   package-macos    ClipDeck.app; Developer ID signed, notarized .dmg when the
 #                    signing secrets exist, else an ad-hoc signed zip
 #   publish          tag pushes only; attaches whatever packaged successfully
@@ -24,6 +28,10 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Dry run on pull requests into main: builds and packages every format,
+  # publishes nothing, macOS stays ad-hoc signed.
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -38,15 +46,21 @@ concurrency:
   group: release-${{ github.ref }}
 
 env:
-  VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version || '0.0.0-pr.0' }}
   CARGO_INCREMENTAL: 0
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: GPUI system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -54,11 +68,11 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-check
-          save-if: false
+          shared-key: release-check-${{ matrix.os }}
       - name: Workspace tests
         run: cargo test --workspace --locked
       - name: Contract oracle
+        if: runner.os == 'Linux'
         run: bash scripts/check.sh spec
 
   build:
@@ -131,11 +145,13 @@ jobs:
   package-linux:
     needs: build
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -162,21 +178,82 @@ jobs:
         with:
           name: binary-windows-x86_64
           path: bin
-      - name: Package
+      - name: Stage files
         shell: pwsh
         run: |
           tar -C bin -xf bin/binary.tar
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item bin/clipdeck.exe stage/
+          # Any non-system DLL produced by the build ships next to the exe.
+          Get-ChildItem bin -Filter *.dll -ErrorAction SilentlyContinue | Copy-Item -Destination stage/
+          Copy-Item LICENSE stage/LICENSE.txt
+          "ClipDeck $($env:VERSION.TrimStart('v')) for Windows (x86_64)`r`n`r`nRun clipdeck.exe; nothing else needs to be installed.`r`nNot code-signed yet: SmartScreen may warn on first launch." | Set-Content stage/README.txt
+      - name: Audit imported DLLs
+        shell: pwsh
+        run: scripts/release/check-windows-deps.ps1 -Exe stage/clipdeck.exe -PackageDir stage
+      - name: Icons from assets/icon.png
+        shell: pwsh
+        run: scripts/release/windows-icons.ps1 -Source crates/clipdeck-app/assets/icon.png -OutDir icons
+      - name: Zip
+        shell: pwsh
+        run: |
+          $name = "clipdeck-v$($env:VERSION.TrimStart('v'))-windows-x86_64"
+          Copy-Item -Recurse stage $name
+          Compress-Archive -Path $name -DestinationPath "dist/$name.zip" -Force
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
           $v = $env:VERSION.TrimStart('v')
-          $name = "clipdeck-v$v-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "stage/$name", dist | Out-Null
-          Copy-Item bin/clipdeck.exe "stage/$name/"
-          Copy-Item LICENSE "stage/$name/LICENSE.txt"
-          "ClipDeck $v for Windows (x86_64)`r`n`r`nRun clipdeck.exe. The executable is not code-signed yet, so SmartScreen may warn on first launch." | Set-Content "stage/$name/README.txt"
-          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip" -Force
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DAppVersion=$v" "/DSourceDir=$PWD\stage" "/DIconFile=$PWD\icons\clipdeck.ico" "/DOutputBase=clipdeck-v$v-windows-x86_64-setup" packaging/windows/clipdeck.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: package-windows-x86_64
           path: dist/*
+          if-no-files-found: error
+
+  package-msix:
+    needs: build
+    if: ${{ !cancelled() && vars.MSIX_IDENTITY_NAME != '' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-windows-x86_64
+          path: bin
+      - name: Build MSIX
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          tar -C bin -xf bin/binary.tar
+          $v = $env:VERSION.TrimStart('v')
+          # MSIX needs four numbers with the last 0. X.Y.Z-pre.N -> X.Y.(Z*100+N).0;
+          # a stable X.Y.Z -> X.Y.(Z*100+99).0 so it sorts after its pre-releases.
+          if ($v -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z]+\.(\d+))?$') { throw "version $v is not X.Y.Z[-pre.N]" }
+          $build = [int]$Matches[3] * 100 + $(if ($Matches[4]) { [int]$Matches[4] } else { 99 })
+          $msixVersion = "$($Matches[1]).$($Matches[2]).$build.0"
+          scripts/release/windows-icons.ps1 -Source crates/clipdeck-app/assets/icon.png -OutDir msix
+          Remove-Item msix/clipdeck.ico
+          Copy-Item bin/clipdeck.exe msix/
+          (Get-Content packaging/windows/msix/AppxManifest.xml -Raw).
+            Replace('__IDENTITY_NAME__', $env:MSIX_IDENTITY_NAME).
+            Replace('__PUBLISHER_DISPLAY_NAME__', $env:MSIX_PUBLISHER_DISPLAY_NAME).
+            Replace('__PUBLISHER__', $env:MSIX_PUBLISHER).
+            Replace('__VERSION__', $msixVersion) | Set-Content msix/AppxManifest.xml -Encoding utf8
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $makeappx.FullName pack /d msix /p "dist/clipdeck-v$v-windows-x86_64.msix" /o
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-msix-x86_64
+          path: dist/*.msix
           if-no-files-found: error
 
   package-macos:

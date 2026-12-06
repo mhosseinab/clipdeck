@@ -151,6 +151,7 @@ fn corrupt_sqlite_is_reported_instead_of_resetting_history() {
         b"not a database"
     );
 }
+#[cfg(unix)]
 #[test]
 fn native_profile_and_database_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;

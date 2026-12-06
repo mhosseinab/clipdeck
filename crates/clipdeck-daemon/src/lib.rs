@@ -12,7 +12,6 @@ pub mod security;
 pub mod sounds;
 pub mod state;
 pub mod worker;
-#[cfg(unix)]
 pub mod profile;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -10,7 +10,6 @@ use sha2::Sha256;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -92,10 +91,7 @@ pub fn open_connection(
     key: Option<&EncryptionKey>,
 ) -> rusqlite::Result<Connection> {
     if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) && !path.exists() {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        match crate::fsec::private_options(OpenOptions::new().write(true).create_new(true))
             .open(path)
         {
             Ok(_) => {}
@@ -161,10 +157,7 @@ fn export_database_inner(
     })?;
     connection.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let reserved = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let reserved = crate::fsec::private_options(OpenOptions::new().write(true).create_new(true))
         .open(destination)?;
     drop(reserved);
     let mut cleanup = OwnedFile::new(destination.to_owned());
@@ -348,22 +341,7 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
     }
 }
 fn open_regular_image(path: &Path) -> io::Result<File> {
-    let expected = fs::symlink_metadata(path)?;
-    if !expected.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Image must be a regular file, not a symlink",
-        ));
-    }
-    let file = File::open(path)?;
-    let actual = file.metadata()?;
-    if !actual.is_file() || expected.dev() != actual.dev() || expected.ino() != actual.ino() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Image changed while it was being opened",
-        ));
-    }
-    Ok(file)
+    crate::fsec::open_regular(path)
 }
 fn reserve_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
     let parent = path.parent().ok_or_else(|| {
@@ -375,10 +353,7 @@ fn reserve_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
             ".clipdeck-write-{}-{suffix}.tmp",
             std::process::id()
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        match crate::fsec::private_options(OpenOptions::new().write(true).create_new(true))
             .open(&temporary)
         {
             Ok(file) => return Ok((temporary, file)),
@@ -395,7 +370,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "File has no parent directory")
     })?;
-    File::open(parent)?.sync_all()
+    crate::fsec::sync_dir(parent)
 }
 struct OwnedFile {
     path: PathBuf,

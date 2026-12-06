@@ -52,6 +52,11 @@ fn code_from_key(key: &str) -> Option<Code> {
 }
 
 /// Tolerant X error handler: a failed grab must not abort the process.
+#[cfg(not(target_os = "linux"))]
+fn install_tolerant_x_error_handler() {}
+
+/// Tolerant X error handler: a failed grab must not abort the process.
+#[cfg(target_os = "linux")]
 fn install_tolerant_x_error_handler() {
     use std::ffi::c_int;
     unsafe extern "C" fn quiet(

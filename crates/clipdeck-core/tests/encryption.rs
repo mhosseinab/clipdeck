@@ -266,6 +266,7 @@ fn key_parser_rejects_invalid_material() {
     assert!(parsed.expose_hex().as_str() == hex.as_str());
 }
 
+#[cfg(unix)]
 #[test]
 fn image_helpers_reject_symlinks_and_use_private_file_modes() {
     use std::os::unix::fs::PermissionsExt;

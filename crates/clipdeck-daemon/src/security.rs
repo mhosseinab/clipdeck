@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -85,23 +84,19 @@ pub fn load_config(profile: &Path) -> Result<PrivacyConfig, String> {
 }
 fn save_config(profile: &Path, config: &PrivacyConfig) -> Result<(), String> {
     fs::create_dir_all(profile).map_err(|e| e.to_string())?;
-    fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    let parent = File::open(profile).map_err(|e| e.to_string())?;
+    clipdeck_core::fsec::restrict_dir(profile).map_err(|e| e.to_string())?;
     let tmp = profile.join(format!(
         ".security-{}.tmp",
         clipdeck_core::store::uuid_v4ish()
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut file = clipdeck_core::fsec::private_options(OpenOptions::new().write(true).create_new(true))
             .open(&tmp)
             .map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut file,&serde_json::json!({"configured":config.configured,"encrypted":config.encrypted,"pending":config.pending,"data_dir":config.data_dir})).map_err(|e|e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         fs::rename(&tmp, profile.join(POLICY_FILE)).map_err(|e| e.to_string())?;
-        parent.sync_all().map_err(|e| e.to_string())
+        clipdeck_core::fsec::sync_dir(profile).map_err(|e| e.to_string())
     })();
     let _ = fs::remove_file(tmp);
     result
@@ -240,7 +235,7 @@ fn real_directory(path: &Path, create: bool) -> Result<(), String> {
             ))
         }
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+    clipdeck_core::fsec::restrict_dir(path).map_err(|e| e.to_string())
 }
 fn validate_generation(path: &Path) -> Result<(), String> {
     real_directory(path, false)?;
@@ -263,10 +258,7 @@ fn mark_generation(path: &Path) -> Result<(), String> {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
         Ok(_) => return Err("Invalid storage-generation marker".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
+            clipdeck_core::fsec::private_options(OpenOptions::new().create_new(true).write(true))
                 .open(marker)
                 .map_err(|e| e.to_string())?
                 .write_all(b"ClipDeck storage generation 1\n")
@@ -349,12 +341,8 @@ fn convert_profile(
             )
             .map_err(|e| format!("Cannot convert image: {e}"))?;
         }
-        File::open(next.join("images"))
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-        File::open(&next)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
+        clipdeck_core::fsec::sync_dir(&next.join("images")).map_err(|e| e.to_string())?;
+        clipdeck_core::fsec::sync_dir(&next).map_err(|e| e.to_string())?;
         save_config(profile, &desired)
     })();
     if let Err(error) = result {
@@ -554,14 +542,11 @@ mod tests {
         let bytes = fs::read(p.0.join(POLICY_FILE)).unwrap();
         let policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(policy.as_object().unwrap().len(), 4);
-        assert_eq!(
-            fs::metadata(p.0.join(POLICY_FILE))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(p.0.join(POLICY_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
     #[test]
     fn policy_rejects_escaping_storage_directory() {
@@ -631,6 +616,7 @@ mod tests {
             .unwrap()
             .starts_with(b"SQLite format 3"));
     }
+    #[cfg(unix)]
     #[test]
     fn failed_image_conversion_preserves_the_active_generation() {
         let p = TestProfile::new();
@@ -694,6 +680,7 @@ mod tests {
         assert!(!p.0.join("clipdeck.sqlite3").exists());
         assert!(!p.0.join("images").exists());
     }
+    #[cfg(unix)]
     #[test]
     fn generation_and_image_directory_symlinks_are_rejected() {
         for image_directory in [false, true] {
