@@ -406,7 +406,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn control_socket_is_private_and_profile_scoped() {
-        let root = std::env::temp_dir().join(format!("clipdeck-ipc-{}", clipdeck_core::store::uuid_v4ish()));
+        // macOS temp paths are long; sockets are limited to 104 bytes there.
+        let root = std::path::Path::new("/tmp").join(format!("clipdeck-ipc-{}", &clipdeck_core::store::uuid_v4ish()[..8]));
         let a = root.join("a");
         let b = root.join("b");
         let _a_lock = lock_profile(&a).unwrap();

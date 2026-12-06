@@ -283,3 +283,19 @@ fn image_helpers_reject_symlinks_and_use_private_file_modes() {
     assert!(write_image(&link, b"replace".to_vec(), Some(&key("ab"))).is_err());
     assert_eq!(read_image(&target, Some(&key("ab"))).unwrap(), b"sample");
 }
+
+/// macOS temp lives behind /var -> /private/var; conversion must still attach.
+#[cfg(unix)]
+#[test]
+fn conversion_under_symlinked_parent_directory_attaches() {
+    let profile = TestProfile::new();
+    let alias = std::env::temp_dir().join(format!("clipdeck-alias-{}", clipdeck_core::store::uuid_v4ish()));
+    std::os::unix::fs::symlink(&profile.0, &alias).unwrap();
+    let source = alias.join("history.sqlite3");
+    let connection = open_connection(&source, writer(), None).unwrap();
+    connection.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
+    drop(connection);
+    let result = export_database(&source, &alias.join("converted.sqlite3"), None, Some(&key("c3")));
+    let _ = std::fs::remove_file(&alias);
+    result.expect("convert through a symlinked parent");
+}

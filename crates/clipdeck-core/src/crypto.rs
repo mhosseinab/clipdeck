@@ -85,6 +85,18 @@ impl EncryptionKey {
 
 /// Apply a raw SQLCipher key before the first schema access. Missing/wrong keys
 /// fail when authenticating the schema; there is no fresh-plaintext fallback.
+/// SQLITE_OPEN_NOFOLLOW (inherited by ATTACH) rejects a symlink anywhere in
+/// the path, and macOS reaches temp and some homes through one
+/// (/var -> /private/var). Resolve the parent directory; NOFOLLOW still
+/// refuses a linked database file.
+fn resolve_parent(path: &Path) -> io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    if let (Some(parent), Some(name)) = (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) {
+        return Ok(parent.canonicalize()?.join(name));
+    }
+    Ok(path.to_path_buf())
+}
+
 pub fn open_connection(
     path: &Path,
     flags: OpenFlags,
@@ -99,19 +111,7 @@ pub fn open_connection(
             Err(error) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
         }
     }
-    // SQLITE_OPEN_NOFOLLOW rejects a symlink anywhere in the path, and macOS
-    // reaches temp and some homes through one (/var -> /private/var). Resolve
-    // the parent directory; NOFOLLOW still refuses a linked database file.
-    #[cfg(unix)]
-    let resolved = match (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) {
-        (Some(parent), Some(name)) => parent
-            .canonicalize()
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
-            .join(name),
-        _ => path.to_path_buf(),
-    };
-    #[cfg(not(unix))]
-    let resolved = path.to_path_buf();
+    let resolved = resolve_parent(path).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let connection = Connection::open_with_flags(&resolved, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     if let Some(key) = key {
         let version: String =
@@ -174,7 +174,8 @@ fn export_database_inner(
         .open(destination)?;
     drop(reserved);
     let mut cleanup = OwnedFile::new(destination.to_owned());
-    let target = destination.to_str().ok_or_else(|| {
+    let attach_path = resolve_parent(destination)?;
+    let target = attach_path.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "Database path is not valid UTF-8",
