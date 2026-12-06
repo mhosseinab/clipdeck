@@ -32,7 +32,7 @@ pub struct EncryptionKey(Arc<Zeroizing<[u8; 32]>>);
 impl EncryptionKey {
     pub fn generate() -> io::Result<Self> {
         let mut bytes = Zeroizing::new([0; 32]);
-        getrandom::fill(bytes.as_mut()).map_err(io::Error::other)?;
+        getrandom::fill(bytes.as_mut()).map_err(|error| io::Error::other(error.to_string()))?;
         Ok(Self(Arc::new(bytes)))
     }
     pub fn from_hex(value: &str) -> Result<Self, String> {
@@ -236,7 +236,7 @@ pub fn write_image(path: &Path, bytes: Vec<u8>, key: Option<&EncryptionKey>) -> 
     let mut nonce = [0; NONCE_BYTES];
     let mut tag = None;
     if let Some(key) = key {
-        getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+        getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
         let derived = key.image_key();
         let cipher = XChaCha20Poly1305::new_from_slice(derived.as_ref())
             .map_err(|_| io::Error::other("Invalid image encryption key"))?;
