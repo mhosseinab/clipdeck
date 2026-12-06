@@ -281,6 +281,7 @@ pub fn run() {
         let model = cx.new(|_| Model { ctl: controller, thumbs: ThumbnailCache::default() });
         cx.set_global(Shell { model: model.clone(), overlay: None, settings: None });
         if let Some(tray) = tray {
+            tray.start(&model.read(cx).ctl);
             cx.observe(&model, move |model, cx| tray.update(&model.read(cx).ctl)).detach();
         }
         cx.spawn(async move |cx| {
