@@ -215,3 +215,41 @@ pub fn colors(cx: &App) -> Colors {
 #[cfg(test)]
 #[path = "theme_tests.rs"]
 mod tests;
+
+/// UI font. No explicit fallback list: GPUI's Linux text system admits a
+/// fallback family only if it has a Latin 'm', which color emoji fonts lack,
+/// so the system fallback (fontconfig / CoreText / DirectWrite) picks faces
+/// for scripts and emoji the primary family does not cover.
+pub fn ui_font() -> gpui::Font {
+    gpui::Font {
+        family: ui_family().clone(),
+        features: gpui::FontFeatures::default(),
+        fallbacks: None,
+        weight: gpui::FontWeight::NORMAL,
+        style: gpui::FontStyle::Normal,
+    }
+}
+
+/// Primary UI family. GPUI maps `.SystemUIFont` to "IBM Plex Sans" on Linux,
+/// which most desktops lack; when the primary family fails to load, the
+/// emoji fallback chain is lost too. Ask fontconfig for the desktop's sans
+/// family instead (once). macOS and Windows keep the system UI font.
+fn ui_family() -> &'static gpui::SharedString {
+    static FAMILY: std::sync::OnceLock<gpui::SharedString> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            std::process::Command::new("fc-match")
+                .args(["-f", "%{family[0]}", "sans-serif"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty())
+                .map(Into::into)
+                .unwrap_or_else(|| ".SystemUIFont".into())
+        } else {
+            ".SystemUIFont".into()
+        }
+    })
+}

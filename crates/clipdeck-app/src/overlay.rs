@@ -30,15 +30,27 @@ pub struct OverlayView {
     text: TextSurface,
     /// Selection at the last frame, to scroll a changed selection into view.
     shown_selection: Option<(usize, usize)>,
-    /// Frame-dump QA only: `CLIPDECK_DUMP_TEXT=search|card` stages a text
+    /// Frame-dump QA only: `CLIPDECK_DUMP_TEXT=search|card|compose` stages a text
     /// selection with its menu (honored only with CLIPDECK_DUMP_UI).
     text_stage: Option<String>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
+clipdeck_ui::impl_text_input!(OverlayView);
+
+impl clipdeck_ui::TextHostRef for OverlayView {
+    fn surface_ref(&self) -> &TextSurface {
+        &self.text
+    }
+}
+
 impl TextHost for OverlayView {
     fn surface(&mut self) -> &mut TextSurface {
         &mut self.text
+    }
+
+    fn text_focus(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     fn field_changed(&mut self, owner: &str, cx: &mut Context<Self>) {
@@ -178,6 +190,10 @@ impl OverlayView {
         let mods = Mods { primary, shift: keystroke.modifiers.shift };
         let key = fixture_key_name(&keystroke.key);
         self.sync_fields(cx);
+        if is_text_input_key(&mut self.text, keystroke) {
+            // Delivered as text through the platform input handler.
+            return;
+        }
         cx.stop_propagation();
         if self.text_key(&key, mods, keystroke, cx) {
             window.refresh();
@@ -261,6 +277,15 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fields(cx);
         self.text.begin_frame();
+        if self.text_stage.as_deref() == Some("compose") {
+            // A Japanese IME mid-conversion: composition underlined, segment selected.
+            self.text_stage = None;
+            self.text.focused = Some("search".into());
+            let field = self.text.field("search", "", false);
+            field.replace_utf16(None, "日本");
+            field.replace_and_mark_utf16(None, "かんじ", Some(0..3));
+            self.field_changed("search", cx);
+        }
         if self.text_stage.as_deref() == Some("search") && !self.ctl(cx).query.is_empty() {
             self.text_stage = None;
             self.text.focused = Some("search".into());
@@ -278,7 +303,7 @@ impl Render for OverlayView {
             .border_color(c.border_subtle)
             .bg(c.canvas)
             .text_color(c.text)
-            .font_family(".SystemUIFont")
+            .font(clipdeck_theme::ui_font())
             .overflow_hidden()
             .relative();
         let root = root_handlers(root, cx);
@@ -1048,4 +1073,17 @@ fn privacy_prompt(ctl: &Controller, c: &Colors, cx: &App) -> impl IntoElement + 
 fn dump_text_stage() -> Option<String> {
     std::env::var_os("CLIPDECK_DUMP_UI")?;
     std::env::var("CLIPDECK_DUMP_TEXT").ok()
+}
+
+/// Keys the platform input handler must receive as text (§13.4): printable
+/// characters without command modifiers, and every key while an IME
+/// composition is open. The key handler lets these propagate.
+pub(crate) fn is_text_input_key(surface: &mut clipdeck_ui::TextSurface, keystroke: &gpui::Keystroke) -> bool {
+    let Some((_, field)) = surface.focused_field() else { return false };
+    if field.marked.is_some() {
+        return true;
+    }
+    let m = &keystroke.modifiers;
+    !(m.control || m.platform || m.alt || m.function)
+        && keystroke.key_char.as_deref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control))
 }

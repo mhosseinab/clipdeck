@@ -3,12 +3,12 @@
 //! Views implement `TextHost` and build inputs and labels through it, so all
 //! text behaves the same in every window.
 
-use crate::text::{selectable, text_menu_rows, TextField, TextHit, TextMenuRow};
+use crate::text::{byte_range_to_utf16, byte_to_utf16, selectable, text_menu_rows, utf16_range_to_bytes, TextField, TextHit, TextMenuRow};
 use crate::{menu_item, menu_separator};
 use clipdeck_theme::{colors, Colors};
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, SharedString, Stateful,
+    anchored, canvas, deferred, div, point, prelude::*, px, Bounds, Context, Div, ElementInputHandler, EntityInputHandler,
+    FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Stateful, UTF16Selection, Window,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -41,6 +41,120 @@ pub trait TextHost: Sized + 'static {
     fn field_changed(&mut self, owner: &str, cx: &mut Context<Self>);
     /// Write text to the system clipboard (through the clipboard worker).
     fn write_clipboard(&mut self, text: String, cx: &mut Context<Self>);
+    /// Focus handle that owns keyboard input for this view's text fields.
+    fn text_focus(&self) -> FocusHandle;
+}
+
+/// Implements `gpui::EntityInputHandler` for a `TextHost` view by
+/// delegating to the `surface::ime_*` functions (all typed text, IME
+/// composition and dead keys go through it).
+#[macro_export]
+macro_rules! impl_text_input {
+    ($view:ty) => {
+        impl gpui::EntityInputHandler for $view {
+            fn text_for_range(&mut self, range: std::ops::Range<usize>, adjusted: &mut Option<std::ops::Range<usize>>, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<String> {
+                $crate::surface::ime_text_for_range(self, range, adjusted)
+            }
+            fn selected_text_range(&mut self, _: bool, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<gpui::UTF16Selection> {
+                $crate::surface::ime_selected_range(self)
+            }
+            fn marked_text_range(&self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<std::ops::Range<usize>> {
+                $crate::surface::ime_marked_range(self)
+            }
+            fn unmark_text(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+                $crate::surface::ime_unmark(self, cx)
+            }
+            fn replace_text_in_range(&mut self, range: Option<std::ops::Range<usize>>, text: &str, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+                $crate::surface::ime_replace(self, range, text, None, false, cx)
+            }
+            fn replace_and_mark_text_in_range(&mut self, range: Option<std::ops::Range<usize>>, text: &str, selected: Option<std::ops::Range<usize>>, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+                $crate::surface::ime_replace(self, range, text, selected, true, cx)
+            }
+            fn bounds_for_range(&mut self, range: std::ops::Range<usize>, element: gpui::Bounds<gpui::Pixels>, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<gpui::Bounds<gpui::Pixels>> {
+                $crate::surface::ime_bounds(self, range, element)
+            }
+            fn character_index_for_point(&mut self, point: gpui::Point<gpui::Pixels>, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<usize> {
+                $crate::surface::ime_index_for_point(self, point)
+            }
+            fn text_length_utf16(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> Option<usize> {
+                $crate::surface::ime_len(self)
+            }
+            fn accepts_text_input(&self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> bool {
+                $crate::surface::ime_accepts(self)
+            }
+        }
+    };
+}
+
+/// Hosts that need `&self` access for the read-only IME queries.
+pub trait TextHostRef {
+    fn surface_ref(&self) -> &TextSurface;
+}
+
+pub fn ime_text_for_range<V: TextHost>(view: &mut V, range: Range<usize>, adjusted: &mut Option<Range<usize>>) -> Option<String> {
+    let (_, f) = view.surface().focused_field()?;
+    let bytes = utf16_range_to_bytes(&f.text, &range);
+    *adjusted = Some(byte_range_to_utf16(&f.text, &bytes));
+    Some(f.text[bytes].to_owned())
+}
+
+pub fn ime_selected_range<V: TextHost>(view: &mut V) -> Option<UTF16Selection> {
+    let (_, f) = view.surface().focused_field()?;
+    Some(UTF16Selection { range: byte_range_to_utf16(&f.text, &f.selection()), reversed: f.caret < f.anchor })
+}
+
+pub fn ime_marked_range<V: TextHost + TextHostRef>(view: &V) -> Option<Range<usize>> {
+    let s = view.surface_ref();
+    let f = s.fields.get(s.focused.as_ref()?)?;
+    f.marked.as_ref().map(|m| byte_range_to_utf16(&f.text, m))
+}
+
+pub fn ime_accepts<V: TextHost + TextHostRef>(view: &V) -> bool {
+    let s = view.surface_ref();
+    s.focused.as_ref().is_some_and(|o| s.fields.contains_key(o))
+}
+
+pub fn ime_len<V: TextHost>(view: &mut V) -> Option<usize> {
+    let (_, f) = view.surface().focused_field()?;
+    Some(byte_to_utf16(&f.text, f.text.len()))
+}
+
+pub fn ime_unmark<V: TextHost>(view: &mut V, cx: &mut Context<V>) {
+    if let Some((_, f)) = view.surface().focused_field() {
+        f.unmark();
+        cx.notify();
+    }
+}
+
+/// Typing, IME commits (`mark == false`) and IME composition updates.
+pub fn ime_replace<V: TextHost>(view: &mut V, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>, mark: bool, cx: &mut Context<V>) {
+    let s = view.surface();
+    s.menu = None;
+    s.selection = None;
+    let Some((owner, f)) = s.focused_field() else { return };
+    if mark {
+        f.replace_and_mark_utf16(range, text, selected);
+    } else {
+        f.replace_utf16(range, text);
+    }
+    view.field_changed(&owner, cx);
+    cx.notify();
+}
+
+pub fn ime_bounds<V: TextHost>(view: &mut V, range: Range<usize>, element: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let s = view.surface();
+    let owner = s.focused.clone()?;
+    let f = s.fields.get(&owner)?;
+    let bytes = utf16_range_to_bytes(&f.text, &range);
+    Some(s.hits.get(&owner).and_then(|h| h.range_bounds(bytes)).unwrap_or(element))
+}
+
+pub fn ime_index_for_point<V: TextHost>(view: &mut V, point: Point<Pixels>) -> Option<usize> {
+    let s = view.surface();
+    let owner = s.focused.clone()?;
+    let i = s.index(&owner, point)?;
+    let f = s.fields.get(&owner)?;
+    Some(byte_to_utf16(&f.text, i))
 }
 
 impl TextSurface {
@@ -95,7 +209,9 @@ impl TextSurface {
 }
 
 /// Builds an editable input bound to the field `owner`.
-pub fn input<V: TextHost>(view: &mut V, owner: &'static str, placeholder: &str, cx: &mut Context<V>) -> Stateful<Div> {
+/// The focused input also registers the platform input handler, so typed
+/// text and IME composition arrive through `EntityInputHandler`.
+pub fn input<V: TextHost + EntityInputHandler>(view: &mut V, owner: &'static str, placeholder: &str, cx: &mut Context<V>) -> Stateful<Div> {
     let c = colors(cx);
     let surface = view.surface();
     let focused = surface.focused.as_deref() == Some(owner);
@@ -105,8 +221,24 @@ pub fn input<V: TextHost>(view: &mut V, owner: &'static str, placeholder: &str, 
         return wire(el, owner, true, cx);
     }
     let caret = focused.then_some(field.caret);
-    let (el, hit) = selectable(SharedString::from(format!("{owner}-text")), field.text.clone(), field.selection(), caret, &c);
+    let (el, hit) = selectable(SharedString::from(format!("{owner}-text")), field.text.clone(), field.selection(), caret, field.marked.clone(), &c);
     view.surface().hits.insert(owner.into(), hit);
+    let el = if focused {
+        let entity = cx.entity();
+        let focus = view.text_focus();
+        el.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, cx| {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+    } else {
+        el
+    };
     wire(el, owner, true, cx)
 }
 
@@ -119,7 +251,7 @@ pub fn label<V: TextHost>(view: &mut V, owner: SharedString, text: impl Into<Sha
         Some((o, t, a, b)) if *o == owner && t.as_str() == text.as_ref() => (*a).min(*b)..(*a).max(*b),
         _ => 0..0,
     };
-    let (el, hit) = selectable(owner.clone(), text.clone(), selection, None, &c);
+    let (el, hit) = selectable(owner.clone(), text.clone(), selection, None, None, &c);
     view.surface().hits.insert(owner.clone(), hit);
     wire_label(el, owner, text, cx)
 }

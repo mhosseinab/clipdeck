@@ -269,13 +269,17 @@ fn sha16(bytes: &[u8]) -> String {
 }
 
 fn percent_decode(s: &str) -> String {
+    // Works on bytes: `%` may be followed by any UTF-8 sequence.
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -317,6 +321,17 @@ fn image_changed(previous_hash: &str, current_hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_decode_handles_any_unicode_without_panicking() {
+        assert_eq!(percent_decode("/tmp/%E6%BC%A2%E5%AD%97 %F0%9F%98%80.txt"), "/tmp/漢字 😀.txt");
+        assert_eq!(percent_decode("/tmp/100%é"), "/tmp/100%é");
+        assert_eq!(percent_decode("/tmp/%é1"), "/tmp/%é1");
+        assert_eq!(percent_decode("/tmp/raw-日本語"), "/tmp/raw-日本語");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("/tmp/%漢字"), "/tmp/%漢字");
+        assert_eq!(percent_decode("%😀x"), "%😀x");
+    }
 
     #[test]
     fn paused_images_are_not_persisted_and_resume_starts_with_a_baseline() {

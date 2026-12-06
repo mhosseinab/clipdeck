@@ -50,9 +50,21 @@ impl Field {
     }
 }
 
+clipdeck_ui::impl_text_input!(SettingsView);
+
+impl clipdeck_ui::TextHostRef for SettingsView {
+    fn surface_ref(&self) -> &TextSurface {
+        &self.text
+    }
+}
+
 impl TextHost for SettingsView {
     fn surface(&mut self) -> &mut TextSurface {
         &mut self.text
+    }
+
+    fn text_focus(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     fn field_changed(&mut self, _owner: &str, _cx: &mut Context<Self>) {}
@@ -158,6 +170,9 @@ impl SettingsView {
             cx.stop_propagation();
             self.text.menu = None;
             cx.notify();
+            return;
+        }
+        if crate::overlay::is_text_input_key(&mut self.text, keystroke) {
             return;
         }
         if let Some((owner, _)) = self.text.focused_field() {
@@ -353,7 +368,7 @@ impl Render for SettingsView {
             .flex()
             .bg(c.canvas)
             .text_color(c.text)
-            .font_family(".SystemUIFont")
+            .font(clipdeck_theme::ui_font())
             .child(nav)
             .child(
                 div()

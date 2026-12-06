@@ -380,3 +380,38 @@ fn type_filter_and_view_counts_follow_the_ui_contract() {
     assert_eq!(counts.boards.get(&board.id), Some(&1));
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn any_unicode_clipboard_text_round_trips_byte_identical() {
+    use clipdeck_core::{classify, derive_pair, ClipFilter, StoreReader};
+    let samples = [
+        "你好，世界 — 漢字かなカナ 한국어",
+        "שלום עולם مرحبا بالعالم",
+        "e\u{301} n\u{303} 👩\u{200d}💻 🏳\u{fe0f}\u{200d}🌈 🇮🇷",
+        "𝔘𝔫𝔦𝔠𝔬𝔡𝔢 𓀀 \u{10ffff}",
+        "zero\u{200b}width\u{feff}bom\ttab\r\ncrlf",
+        "नमस्ते ສະບາຍດີ ሰላም Ελληνικά",
+        &"😀".repeat(5000),
+    ];
+    let profile = Profile::new();
+    let mut store = Store::open(&profile.0);
+    for (n, text) in samples.iter().enumerate() {
+        let kind = classify(text);
+        let (title, preview) = derive_pair(kind, text, None);
+        let mut it = item(n, text);
+        it.item_type = kind;
+        it.title = title;
+        it.preview = preview;
+        store.add_item(it);
+    }
+    let reader = StoreReader::open(store.path()).unwrap();
+    for (n, text) in samples.iter().enumerate() {
+        let id = format!("clip-{n}");
+        assert_eq!(store.find(&id).unwrap().content, *text, "full payload for copy is byte-identical");
+        let summary = store.summary(&id).unwrap();
+        assert!(text.starts_with(&summary.content.trim_end_matches('…')) || summary.content.chars().count() <= 4097);
+        let needle: String = text.chars().skip(1).take(3).collect();
+        let page = reader.page(&needle, &ClipFilter::default(), 0, 64).unwrap();
+        assert!(page.items.iter().any(|i| i.id == id), "search finds {needle:?}");
+    }
+}

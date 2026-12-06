@@ -37,7 +37,7 @@ original.
 - `spec/behavior.md`: behavior contract; fixtures take precedence when
   prose and fixture expectations disagree. Report the disagreement.
 - `spec/fixtures/`, `spec/schema/`, `spec/examples/`: parity vectors and formats.
-- `spec/verify.rs`: independent Rust reference oracle (244 checks). Run it
+- `spec/verify.rs`: independent Rust reference oracle (334 checks). Run it
   with `bash scripts/check.sh spec`; it does not import the application core.
 - `apps/linux/crates/core/`: platform-independent behavior + fixture tests
   (`cargo test -p clipdeck-core`).
@@ -140,7 +140,7 @@ The multiplatform app lives in `crates/` (see `docs/gpui-refactor-plan.md` §9);
 `apps/linux` is the legacy winit app kept until parity. Run tests with
 `cargo test --workspace` at the repo root. For frame QA without input injection,
 run under `Xvfb` with `mesa-vulkan-drivers` (lavapipe), set `CLIPDECK_DUMP_UI`
-and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION` (`CLIPDECK_DUMP_TEXT=search|card` stages a
+and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION` (`CLIPDECK_DUMP_TEXT=search|card|compose` stages a
 text selection with its menu), then capture the X root window.
 
 Release CI: `.github/workflows/release.yml` builds Linux (amd64/arm64 tar + deb),

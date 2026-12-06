@@ -490,6 +490,20 @@ opens only when that card holds a non-empty selection; otherwise the card
 menu (§13.1) opens. A single click on a card still selects it, and a
 double-click still copies the card and closes the overlay.
 
+Text entry goes through the platform text-input system (IME), not raw key
+codes, so every Unicode scalar can be typed: input methods (Chinese, Japanese,
+Korean, Vietnamese…), dead keys and compose sequences, emoji pickers and
+RTL scripts. While an IME composition is open its text is shown underlined
+in the input, every key belongs to the IME, and no overlay shortcut fires.
+Committed and composed text replace the composition, else the selection.
+Offsets exchanged with the platform are UTF-16 code units; the model keeps
+UTF-8 and never splits a scalar. Single-line inputs turn CR and LF into
+spaces; text is otherwise stored as given (no Unicode normalization), so
+combining marks, ZWJ sequences and astral characters survive unchanged.
+Results are normative in `fixtures/text-input.json`. Clipboard text of any
+Unicode content is captured, stored, searched, previewed and copied back
+byte-identical; previews and summaries truncate on scalar boundaries.
+
 ### 13.3 Other UI rules
 
 - Sidebar rows show item counts for History, Pinned, Paste Stack and each

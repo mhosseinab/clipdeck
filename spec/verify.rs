@@ -582,6 +582,69 @@ fn route_key(context: &str, key: &str, mods: &[&str]) -> &'static str {
     }
 }
 
+/// Independent model of §13.4 text input: the buffer is UTF-16 code units.
+struct InputModel {
+    units: Vec<u16>,
+    anchor: usize,
+    caret: usize,
+    marked: Option<(usize, usize)>,
+    multiline: bool,
+}
+
+impl InputModel {
+    fn target(&self, range: &Value) -> (usize, usize) {
+        match range.as_array() {
+            Some(r) => (r[0].as_u64().unwrap_or(0) as usize, r[1].as_u64().unwrap_or(0) as usize),
+            None => self.marked.unwrap_or((self.anchor.min(self.caret), self.anchor.max(self.caret))),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<u16> {
+        let text = if self.multiline { text.replace("\r\n", "\n") } else { text.replace('\r', " ").replace('\n', " ") };
+        text.encode_utf16().collect()
+    }
+
+    fn apply(&mut self, op: &Value) {
+        let op = op.as_array().cloned().unwrap_or_default();
+        match op.first().and_then(Value::as_str) {
+            Some("commit") => {
+                let (a, b) = self.target(&op[1]);
+                let new = self.encode(op[2].as_str().unwrap_or(""));
+                self.units.splice(a..b, new.iter().copied());
+                self.caret = a + new.len();
+                self.anchor = self.caret;
+                self.marked = None;
+            }
+            Some("mark") => {
+                let (a, b) = self.target(&op[1]);
+                let new = self.encode(op[2].as_str().unwrap_or(""));
+                self.units.splice(a..b, new.iter().copied());
+                self.marked = (!new.is_empty()).then_some((a, a + new.len()));
+                match op[3].as_array() {
+                    Some(sel) => {
+                        self.anchor = a + sel[0].as_u64().unwrap_or(0) as usize;
+                        self.caret = a + sel[1].as_u64().unwrap_or(0) as usize;
+                    }
+                    None => {
+                        self.caret = a + new.len();
+                        self.anchor = self.caret;
+                    }
+                }
+            }
+            Some("unmark") => self.marked = None,
+            _ => {}
+        }
+    }
+
+    fn result(&self) -> Value {
+        json!({
+            "text": String::from_utf16_lossy(&self.units),
+            "marked": self.marked.map(|(a, b)| json!([a, b])).unwrap_or(Value::Null),
+            "selection": [self.anchor.min(self.caret), self.anchor.max(self.caret)],
+        })
+    }
+}
+
 fn text_menu(kind: &str, text_len: u64, selection: (u64, u64), clipboard: bool) -> Vec<(&'static str, bool)> {
     let selected = selection.0 != selection.1;
     let has_text = text_len > 0;
@@ -882,6 +945,19 @@ fn validate(root: &Path) -> Result<Checks> {
             .into_iter().map(|(id, on)| json!([id, on])).collect();
         checks.equal(json!(rows), &case["expected"], label("text-menu", case, "rows"));
     }
+    for case in array(fixture("text-input")?, "cases")? {
+        let mut model = InputModel {
+            units: string(case, "text")?.encode_utf16().collect(),
+            anchor: case["anchor"].as_u64().ok_or("anchor")? as usize,
+            caret: case["caret"].as_u64().ok_or("caret")? as usize,
+            marked: None,
+            multiline: truthy(&case["multiline"]),
+        };
+        for op in case["ops"].as_array().ok_or("ops")? {
+            model.apply(op);
+        }
+        checks.equal(model.result(), &case["expected"], label("text-input", case, "result"));
+    }
     for case in array(&text, "cardRightClick")? {
         let menu = if truthy(&case["cardHasSelection"]) { "textMenu" } else { "cardMenu" };
         checks.equal(json!(menu), &case["expected"], label("text-menu", case, "right-click"));
@@ -1152,7 +1228,7 @@ mod tests {
         )
         .unwrap();
         let checks = validate(&tree.0).unwrap();
-        assert_eq!(checks.count, 244);
+        assert_eq!(checks.count, 334);
         assert_eq!(checks.failures, 1);
     }
 
@@ -1182,7 +1258,7 @@ mod tests {
     #[test]
     fn repository_fixture_tree_retains_all_checks() {
         let result = validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-        assert_eq!(result.count, 244);
+        assert_eq!(result.count, 334);
         assert_eq!(result.failures, 0);
     }
 }
