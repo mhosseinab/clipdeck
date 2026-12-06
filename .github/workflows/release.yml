@@ -46,6 +46,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
+  # A newer push to a PR supersedes its dry run; tag releases never cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version || '0.0.0-pr.0' }}
