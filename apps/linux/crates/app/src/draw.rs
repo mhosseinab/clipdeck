@@ -7,7 +7,7 @@ use unicode_bidi::BidiInfo;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Visual-center baseline bias (verified against frame dumps).
-const CENTER_BIAS: f32 = 0.345;
+pub const CENTER_BIAS: f32 = 0.345;
 
 /// Wrapped-text line advance as a multiple of `px` (single source of truth).
 pub const LINE_ADVANCE: f32 = 1.55;
@@ -129,6 +129,59 @@ impl Fonts {
                 }
             }
         }
+    }
+
+    /// Width of the first `chars` characters of `s`.
+    pub fn prefix_width(&self, px: f32, s: &str, chars: usize) -> f32 {
+        let end = s.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(s.len());
+        self.width(px, &s[..end], Face::Regular)
+    }
+
+    /// Char boundary nearest to `x` (measured from the start of `s`).
+    pub fn char_at_x(&self, px: f32, s: &str, x: f32) -> usize {
+        if x <= 0.0 { return 0; }
+        let mut prev = 0.0;
+        for (i, (b, c)) in s.char_indices().enumerate() {
+            let next = self.width(px, &s[..b + c.len_utf8()], Face::Regular);
+            if x < (prev + next) / 2.0 { return i; }
+            prev = next;
+        }
+        s.chars().count()
+    }
+
+    /// Visual lines of `s` wrapped to `max_w`, as char ranges (newlines excluded).
+    /// Lines break after the last space that fits, or mid-word when none does, so
+    /// every char belongs to exactly one line and editing positions stay exact.
+    pub fn wrap_spans(&self, max_w: f32, px: f32, s: &str) -> Vec<(usize, usize)> {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start <= chars.len() {
+            let para_end = chars[start..].iter().position(|&c| c == '\n').map(|p| start + p).unwrap_or(chars.len());
+            let mut ls = start;
+            loop {
+                let mut w = 0.0;
+                let mut end = ls;
+                let mut last_space = None;
+                while end < para_end {
+                    let adv = self.width(px, &chars[end].to_string(), Face::Regular);
+                    if w + adv > max_w && end > ls { break; }
+                    w += adv;
+                    if chars[end] == ' ' { last_space = Some(end + 1); }
+                    end += 1;
+                }
+                if end < para_end {
+                    if let Some(sp) = last_space { end = sp; }
+                    out.push((ls, end));
+                    ls = end;
+                } else {
+                    out.push((ls, para_end));
+                    break;
+                }
+            }
+            start = para_end + 1;
+        }
+        out
     }
 
     /// Left-aligned, vertically centered on `cy`.
@@ -736,5 +789,36 @@ mod tests {
         let s = "one two three four five six seven eight nine ten";
         let lines = fonts.layout_lines(60.0, 12.0, s, Face::Regular, 3);
         assert!(lines.len() <= 3);
+    }
+
+    #[test]
+    fn wrap_spans_cover_every_char_exactly_once() {
+        let fonts = Fonts::bundled();
+        let s = "alpha beta gamma delta\n\nsupercalifragilistic end\n";
+        let spans = fonts.wrap_spans(60.0, 12.0, s);
+        let chars: Vec<char> = s.chars().collect();
+        let mut covered: Vec<char> = Vec::new();
+        for (i, (a, b)) in spans.iter().enumerate() {
+            assert!(a <= b);
+            if i > 0 && chars.get(a.wrapping_sub(1)) == Some(&'\n') { covered.push('\n'); }
+            covered.extend(&chars[*a..*b]);
+            let line: String = chars[*a..*b].iter().collect();
+            assert!(fonts.width(12.0, line.trim_end(), Face::Regular) <= 60.5 || b - a == 1, "line too wide: {line:?}");
+        }
+        assert_eq!(covered.iter().collect::<String>(), s);
+        assert_eq!(*spans.last().unwrap(), (chars.len(), chars.len()), "trailing newline keeps an empty last line");
+        assert_eq!(fonts.wrap_spans(60.0, 12.0, ""), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn char_at_x_inverts_prefix_width() {
+        let fonts = Fonts::bundled();
+        let s = "héllo wörld";
+        for n in 0..=s.chars().count() {
+            let x = fonts.prefix_width(13.0, s, n);
+            assert_eq!(fonts.char_at_x(13.0, s, x), n);
+        }
+        assert_eq!(fonts.char_at_x(13.0, s, -5.0), 0);
+        assert_eq!(fonts.char_at_x(13.0, s, 9999.0), s.chars().count());
     }
 }

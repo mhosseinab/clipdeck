@@ -112,7 +112,8 @@ original.
   on Show for release-frame QA; `delete`, `delete-board`, `remove-board` stage
   safe confirmation prompts, and `drop` stages timed move feedback. `drag`
   stages a display-only drag preview during
-  rendering. These modes are honored only with CLIPDECK_DUMP_UI and must be
+  rendering. `CLIPDECK_DUMP_TEXT=search|edit` stages a search query or clip edit
+  with a text selection and caret. These modes are honored only with CLIPDECK_DUMP_UI and must be
   unset for manual live QA so real pointer movement is not overridden.
   Native data lives in `<data_dir>/clipdeck.sqlite3`; old `clipdeck-store.json`
   files are ignored, including old settings. Only legacy JSON history may be
