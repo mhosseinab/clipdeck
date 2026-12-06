@@ -100,9 +100,53 @@ existing §12 rule).
   Copy hex/rgb), then Remove from board (only inside a board) and Delete. It
   opens on right-click, the Menu key or Shift+F10, and is fully
   keyboard-navigable. Escape closes the menu before it closes the overlay.
-- Still to design: the remaining Settings sections, a drag-to-board drop
-  highlight, toasts, and macOS/Windows window chrome. The app icon stays
-  user-provided; the brand slot in Figma is a placeholder.
+- Settings: all eight sections are designed (General, Shortcuts, Privacy,
+  Storage & Security, Paste & Stack, Hooks, Sync, About). Controls that a
+  platform can't support are hidden there, as §12 requires.
+- New in the designs. Each needs a spec decision before it is built:
+  the `P` pin shortcut, `Ctrl+F` focus search, the Menu key context menu,
+  the `System` theme option, and recent clips in the tray menu.
+- Still to design: a drag-to-board drop highlight, toasts, and macOS/Windows
+  window chrome. The app and tray icons stay user-provided; the Figma slots
+  are placeholders.
+
+## 3a. Tray icon and tray menu
+
+Design: Figma section *Tray* (icon states, per-OS asset sizes, menus).
+
+Menu, the same on every OS: Open ClipDeck · Recent (last 3, truncated) ·
+Paste stack › (Pop next / items / Clear stack) · Pause capture ✓ ·
+Settings… · Quit ClipDeck. When storage is locked or encrypted and the key
+is missing, Recent is omitted and the icon shows the error state.
+
+Icon states: Idle, Paused, Locked/error, Stack active. There is one base
+artwork per platform, and the state badge is composited in code onto the
+RGBA buffer before it is handed over. That is pixel data, not drawn artwork.
+
+Implementation: one crate, `tray-icon` (Tauri). Its menus come from `muda`,
+plus its `ksni` backend on Linux. Per the crate's docs [Verified via
+Context7]:
+
+| OS | Backend | Threading | Notes |
+| --- | --- | --- | --- |
+| Linux | `ksni` feature (StatusNotifierItem + DBusMenu) | runs its own D-Bus worker thread, no GTK loop | Build without the default `libappindicator` feature, so there's no GTK dependency. GNOME shows SNI only with the AppIndicator extension (Ubuntu ships it); without a watcher, report "tray unavailable" in Settings and keep the CLI and hotkey working. |
+| macOS | `NSStatusItem` | must be created on the **main thread after the event loop is running** | GPUI owns the main run loop, so create the tray in the app's `run` callback on the foreground executor. Use a template icon (`with_icon_templated`). Set `NSApplicationActivationPolicyAccessory` / `LSUIElement` so the app has no Dock icon. |
+| Windows | `Shell_NotifyIconW` | an event loop must run on the creating thread | Create it on GPUI's main (message-loop) thread. Left-click toggles the overlay, right-click shows the menu. Swap light/dark ICO on theme change. Re-add after an Explorer restart if the crate doesn't [unverified]. |
+
+Wiring: tray and menu events go into the same single `AppModel` mutation
+path, never a second one. Menu state (Pause check, stack count, recent rows)
+is rebuilt from a display-only snapshot, like today's `RwLock<TrayView>`.
+The current `ksni = "0.2"` direct dependency is dropped.
+
+Icon artwork prompts (run them in your image generator, then hand me the
+files):
+1. *Base glyph:* "Minimal monochrome tray icon for a clipboard-history app
+   called ClipDeck: two slightly offset stacked cards with a small clip at the
+   top, bold geometric shapes, readable at 16×16, solid black on transparent,
+   no text, no gradients, square canvas, 1024 px."
+2. *Linux/Windows colored variants:* the same prompt, but "white glyph on
+   transparent" for dark panels and "#1A1D26 glyph on transparent" for light
+   panels.
 
 ## 4. Phases (each one ends green: `cargo test --workspace`, `scripts/check.sh spec`)
 
