@@ -8,6 +8,6 @@
 dist-electron/
 dist/
 node_modules/
-release/
+/release/
 target
 target/
