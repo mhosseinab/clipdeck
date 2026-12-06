@@ -42,9 +42,12 @@ shlib="$work/shlib"
 mkdir -p "$shlib/debian"
 printf 'Source: clipdeck\n\nPackage: clipdeck\nArchitecture: any\n' > "$shlib/debian/control"
 abs_bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
-linked=$(cd "$shlib" && dpkg-shlibdeps -O "$abs_bin" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+# Not fatal: a library without package metadata must not stop packaging.
+linked=$(cd "$shlib" && dpkg-shlibdeps --ignore-missing-info -O "$abs_bin" 2>"$work/shlibdeps.log" \
+  | sed -n 's/^shlibs:Depends=//p') || true
 if [ -z "$linked" ]; then
-  echo "dpkg-shlibdeps failed; using libc6 only for linked libraries" >&2
+  cat "$work/shlibdeps.log" >&2
+  echo "::warning::dpkg-shlibdeps failed; using libc6 only for linked libraries" >&2
   linked="libc6"
 fi
 # Drop dlopened entries that dpkg-shlibdeps already listed (with versions).

@@ -163,6 +163,10 @@ jobs:
         with:
           name: binary-linux-${{ matrix.arch }}
           path: bin
+      - name: Install the libraries the binary links (for dpkg-shlibdeps)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev libxkbcommon0 libxkbcommon-x11-0 libxcb1 libdbus-1-3
       - name: Package
         run: |
           tar -C bin -xf bin/binary.tar
