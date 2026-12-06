@@ -4,7 +4,11 @@ This document is normative. `MUST`, `SHOULD`, and `MAY` follow RFC 2119.
 The JSON files under `fixtures/` are machine-readable test vectors for this
 contract; where prose and fixtures disagree, the fixtures win.
 
-Supported implementation: `apps/linux` (Rust). Linux is the only release target.
+Supported implementation: the Rust workspace at the repository root (GPUI
+desktop app). Targets: Linux (X11, XWayland, Wayland), macOS and Windows.
+Platform differences are limited to the capability table in §12; everything
+else is identical on every platform. `apps/linux` is the legacy Linux build,
+kept until the GPUI build reaches parity.
 Behavior described here is reimplemented from observed feature evidence of a
 commercial clipboard manager; no code or assets of that product are used.
 
@@ -98,7 +102,10 @@ truth). Unknown settings keys read from disk MUST be preserved on write
 
 ### 2.5 sourceApp
 
-- Linux: window-manager title of the active window, or `null` when unknown.
+- Linux X11: window-manager title of the active window. Wayland: `null`.
+- macOS: localized name of `NSWorkspace.frontmostApplication`.
+- Windows: file stem of the foreground window's process executable.
+- `null` whenever the platform cannot tell.
 - Capture is asynchronous by nature; `sourceApp` MAY be attributed up to
   250 ms after the change event.
 
@@ -320,8 +327,9 @@ are in `fixtures/encryption-policy.json`.
 - Definition: `settings.hooks` entries `{event: "copy"|"paste", command}`.
   UI encoding `event=command` splits at the **first** `=`; both sides are
   trimmed; lines with unknown events or empty commands are dropped.
-- Execution: `/bin/sh -c <command>` with the item's `content` written to the
-  process's stdin (then closed). Timeout **5000 ms**, then kill.
+- Execution: `/bin/sh -c <command>` (Linux, macOS) or `cmd /C <command>`
+  (Windows) with the item's `content` written to the process's stdin (then
+  closed). Timeout **5000 ms**, then kill.
 - All matching hooks run concurrently. Hook failures are silent and MUST NOT
   affect the app.
 - `copy` fires on capture and on explicit copy; `paste` fires on paste and
@@ -378,6 +386,13 @@ Default: **enabled**.
   in `fixtures/autostart.json`; disable removes the file. Exec line:
   `Exec="<absolute-executable>"` (native binary needs no arguments; AppImage
   installs use the AppImage path).
+- **macOS**: a per-user LaunchAgent
+  `~/Library/LaunchAgents/io.github.mhosseinab.clipdeck.plist` with
+  `ProgramArguments = [<absolute-executable>]` and `RunAtLoad = true`;
+  disable removes the file.
+- **Windows**: value `ClipDeck` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` holding the quoted
+  absolute executable path; disable deletes the value.
 - The setting is applied on change and re-applied at startup of packaged
   builds.
 
@@ -396,7 +411,23 @@ Default: **enabled**.
 
 ---
 
-### Linux capability visibility
+### Platform capabilities
+
+| Capability | Linux X11 | Linux Wayland | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| `sourceApp` (§2.5) | yes | no | yes | yes |
+| Transient markers (§2.2 rule 2) | no | no | yes | yes (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`=0) |
+| Confidential / excluded apps (§2.2 rules 3–4) | yes | no | yes | yes |
+| Global shortcut (§10) | yes | system binding to `clipdeck toggle` | yes | yes |
+| `showInScreenShare=false` exclusion | no | no | yes | yes |
+| Network link previews | yes | yes | yes | yes |
+| Tray icon | StatusNotifierItem (needs a watcher) | same | menu bar | notification area |
+
+Settings MUST omit controls whose capability is "no" on the running platform
+and MUST explain unavailable source-app filtering. Stored values stay
+preserved.
+
+### Linux capability visibility (legacy `apps/linux` build)
 
 Transient-marker filtering, screen-share exclusion and network link previews
 are unsupported in the current Linux capture/rendering backend. Settings MUST
@@ -406,7 +437,7 @@ omitted and Settings explains that app exclusions cannot protect such captures.
 Stored preference values remain preserved for format compatibility. Watch/pause
 remains available. No OS permissions or simulated input are used to infer origins.
 
-## 13. UI layer (informational)
+## 13. UI layer
 
 The overlay presents: search field, sidebar (History / Pinned / pinboards),
 horizontal card strip with per-type previews, paste-stack panel, hints row,
@@ -417,6 +448,47 @@ to sidebar boards. Removing from a board preserves History unless the user
 opts into deleting from History. Each card has a pin/unpin control. No synthetic
 input is used. External drag-out and manual card reordering are not implemented.
 The strip loads bounded pages of summaries around the visible position.
+
+Key routing for every UI context is normative in `fixtures/keymap.json`
+(`primary` = Ctrl on Linux/Windows, Cmd on macOS). Plain letters in the strip
+type into the search; pin is `primary+P`, focus search is `primary+F`.
+
+### 13.1 Card context menu
+
+Opened by secondary click on a card, the Menu key or Shift+F10 on the
+selected card. Rows and their order are normative in
+`fixtures/context-menu.json`. Row behavior: copyClose/copy/copyPlain/edit/
+pin/stack/delete are the same actions as their shortcuts; moveToBoard opens
+a submenu of boards plus "New board…"; removeFromBoard follows the board
+removal confirmation; openLink opens the URL with the system handler;
+saveImage writes the original PNG to a user-chosen path (in an encrypted
+profile only after an explicit confirmation that the written file is
+plaintext); copyHex/copyRgb copy the normalized color strings defined by
+`colorConversion`. Escape or a click outside closes the menu without closing
+the overlay.
+
+### 13.2 Type filter
+
+The toolbar shows the chips from `fixtures/type-filter.json` in order; one
+chip is active (default `all`). The filter, the sidebar view and the search
+query combine by AND. The active chip resets to `all` when the overlay is
+shown.
+
+### 13.3 Other UI rules
+
+- Sidebar rows show item counts for History, Pinned, Paste Stack and each
+  board; counts come from bounded `COUNT` queries.
+- The Paste Stack view lists stacked items in pop order, lets the user switch
+  FIFO/LIFO, unstack one item, or clear the stack.
+- Delete confirmation offers "Don't ask again this session"; the choice is
+  never persisted.
+- Settings edits are a draft: Save commits, Revert discards, Back keeps the
+  draft. `theme: "system"` follows the OS appearance.
+- With no results, the strip shows an empty state with a Clear search action.
+- Tray menu: Open ClipDeck, up to 3 recent clip previews (omitted while the
+  profile is locked), Paste stack submenu (Pop next, items, Clear stack),
+  Pause capture (checked when `watchEnabled == false`), Settings…, Quit.
+  Tray icon states: idle, paused, locked/error, stack-active.
 Thumbnail pixels use an 8 MiB LRU budget with at most 256 entries, including
 failed loads. Cache validity follows the image key, target size and file
 revision, not unrelated store changes. Thumbnail decoding skips PNG data over

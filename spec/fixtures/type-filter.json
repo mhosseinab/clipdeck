@@ -1,0 +1,15 @@
+{
+  "fixture": "type-filter",
+  "specRef": "spec/behavior.md#132-type-filter",
+  "description": "Overlay type filter chips in display order and which item types each chip shows. 'all' shows every type. html folds into text. The filter combines with the sidebar view (History/Pinned/board) and the search query by AND.",
+  "chips": ["all", "text", "link", "code", "image", "color", "file"],
+  "cases": [
+    { "id": "all-shows-everything", "chip": "all", "expected": ["text","html","link","code","image","color","file"] },
+    { "id": "text-includes-html", "chip": "text", "expected": ["text","html"] },
+    { "id": "link-only", "chip": "link", "expected": ["link"] },
+    { "id": "code-only", "chip": "code", "expected": ["code"] },
+    { "id": "image-only", "chip": "image", "expected": ["image"] },
+    { "id": "color-only", "chip": "color", "expected": ["color"] },
+    { "id": "file-only", "chip": "file", "expected": ["file"] }
+  ]
+}
