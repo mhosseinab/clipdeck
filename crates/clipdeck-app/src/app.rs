@@ -270,6 +270,8 @@ pub fn run() {
 
     let ports = Ports { events: Some(proxy.clone()), worker: Some(worker_tx), accel: Some(accel_tx), pages: Some(pages) };
     gpui_platform::application().run(move |cx: &mut App| {
+        // The daemon outlives its windows (overlay closes on hide).
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
         if let Err(error) = clipdeck_theme::init(theme, cx) {
             eprintln!("cannot load theme: {error}");
             cx.quit();
@@ -289,6 +291,12 @@ pub fn run() {
         .detach();
         if show_first {
             dispatch(AppEvent::Show, cx);
+        }
+        if std::env::var_os("CLIPDECK_DUMP_UI").is_some() {
+            if let Ok(spec) = std::env::var("CLIPDECK_DUMP_STATE") {
+                dispatch(AppEvent::Show, cx);
+                with_ctl(cx, |ctl| ctl.pending_stage = Some(spec));
+            }
         }
     });
     let _ = std::fs::remove_file(socket);

@@ -29,6 +29,8 @@ pub struct OverlayView {
     field: Option<TextField>,
     /// Next typed character replaces the query (primary+A).
     replace_query: bool,
+    /// Selection at the last frame, to scroll a changed selection into view.
+    shown_selection: Option<(usize, usize)>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -39,7 +41,7 @@ impl OverlayView {
             cx.on_release(|_, cx| cx.defer(crate::app::overlay_closed)),
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
-        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), field: None, replace_query: false, _subscriptions: subscriptions }
+        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), field: None, replace_query: false, shown_selection: None, _subscriptions: subscriptions }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -230,6 +232,11 @@ impl Render for OverlayView {
             .relative();
         if self.ctl(cx).privacy_prompt {
             return root.child(privacy_prompt(self.ctl(cx), &c, cx));
+        }
+        let selection = (self.ctl(cx).selected, self.ctl(cx).page_offset);
+        if self.shown_selection != Some(selection) {
+            self.shown_selection = Some(selection);
+            self.scroll_to_selected(cx);
         }
         let sidebar = self.sidebar(&c, cx);
         let toolbar = self.toolbar(&c, cx);
@@ -673,7 +680,7 @@ impl OverlayView {
             .id("scrim")
             .absolute()
             .inset_0()
-            .bg(c.scrim)
+            .bg(c.scrim.opacity(0.55))
             .flex()
             .items_center()
             .justify_center()

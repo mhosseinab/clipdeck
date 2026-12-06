@@ -82,7 +82,11 @@ impl SettingsView {
             cx.on_release(|_, cx| cx.defer(crate::app::settings_closed)),
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
-        Self { model, focus: cx.focus_handle(), section: Section::General, editing: None, hook_event: "copy".into(), recording: false, _subscriptions: subscriptions }
+        let section = std::env::var_os("CLIPDECK_DUMP_UI")
+            .and_then(|_| std::env::var("CLIPDECK_DUMP_SECTION").ok())
+            .and_then(|name| Section::ALL.into_iter().find(|s| s.label().eq_ignore_ascii_case(&name)))
+            .unwrap_or(Section::General);
+        Self { model, focus: cx.focus_handle(), section, editing: None, hook_event: "copy".into(), recording: false, _subscriptions: subscriptions }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -197,13 +201,15 @@ fn row(title: &str, detail: &str, control: impl IntoElement, c: &Colors) -> impl
         .border_color(c.border_subtle)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(div().text_size(px(13.)).child(title.to_string()))
                 .when(!detail.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.text_tertiary).child(detail.to_string()))),
         )
-        .child(control)
+        .child(div().flex_none().child(control))
 }
 
 fn draft_toggle(id: &'static str, on: bool, enabled: bool, set: fn(&mut Settings, bool), cx: &App) -> impl IntoElement + use<> {

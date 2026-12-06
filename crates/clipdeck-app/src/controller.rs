@@ -109,6 +109,8 @@ pub struct Controller {
     pub skip_delete_confirm: bool,
     /// Paste-stack side panel visibility.
     pub stack_panel: bool,
+    /// Frame-dump staging waiting for the first page.
+    pub pending_stage: Option<String>,
 }
 
 impl Controller {
@@ -143,6 +145,7 @@ impl Controller {
             notice: None,
             skip_delete_confirm: false,
             stack_panel: false,
+            pending_stage: None,
         };
         controller.refresh();
         controller
@@ -636,6 +639,9 @@ impl Controller {
                 }
                 Err(error) => self.page_error = Some(error),
             }
+            if let Some(spec) = self.pending_stage.take() {
+                self.stage_for_dump(&spec);
+            }
             self.commands.push(Command::Redraw);
         }
         if self.page_inflight.is_none() {
@@ -886,6 +892,43 @@ impl Controller {
         self.app.save();
         self.refresh();
         self.commands.push(Command::Redraw);
+    }
+
+    /// Frame-dump QA staging (`CLIPDECK_DUMP_STATE`, honored only together
+    /// with `CLIPDECK_DUMP_UI`). Comma-separated steps; unknown steps are ignored.
+    pub fn stage_for_dump(&mut self, spec: &str) {
+        for step in spec.split(',').map(str::trim) {
+            let (name, arg) = step.split_once(':').unwrap_or((step, ""));
+            match name {
+                "query" => self.set_query(arg.to_owned()),
+                "chip" => {
+                    if let Some(chip) = Chip::ALL.into_iter().find(|c| c.id() == arg) {
+                        self.set_chip(chip);
+                    }
+                }
+                "select" => self.select(arg.parse().unwrap_or(0)),
+                "stack" => self.stack_panel = true,
+                "view" => self.set_view(match arg {
+                    "pinned" => View::Pinned,
+                    "stack" => View::Stack,
+                    _ => self.app.store.pinboards.first().map(|b| View::Board(b.id.clone())).unwrap_or(View::History),
+                }),
+                "menu" => {
+                    self.open_menu(self.selected, (420.0, 160.0));
+                    if arg == "submenu" {
+                        if let Some(menu) = self.menu.as_mut() {
+                            menu.highlighted = menu.rows.iter().position(|r| *r == MenuRow::MoveToBoard);
+                        }
+                        self.submenu(true);
+                    }
+                }
+                "delete" => self.request_delete(),
+                "edit" => self.begin_edit(),
+                "newboard" => self.dialog = Some(Dialog::NewBoard { name: arg.to_owned(), then_move: None }),
+                "settings" => self.open_settings(),
+                _ => {}
+            }
+        }
     }
 
     pub fn drain_commands(&mut self) -> Vec<Command> {
