@@ -1,0 +1,256 @@
+name: Release
+
+# Builds the GPUI app for Linux, macOS and Windows and, for a pushed `v*` tag,
+# publishes a GitHub release. A tag with a suffix (v3.0.0-alpha.2) becomes a
+# pre-release. Run it by hand (workflow_dispatch) for a dry run: everything is
+# built and kept as workflow artifacts, nothing is published.
+#
+#   check            tests + contract oracle; publishing requires it
+#   build            release binaries (macOS: arm64 + x86_64, joined with lipo)
+#   package-linux    tarball + .deb per arch
+#   package-windows  zip
+#   package-macos    ClipDeck.app; Developer ID signed, notarized .dmg when the
+#                    signing secrets exist, else an ad-hoc signed zip
+#   publish          tag pushes only; attaches whatever packaged successfully
+#
+# macOS signing secrets (repository → Settings → Secrets → Actions):
+#   MACOS_CERT_P12_BASE64   base64 of the "Developer ID Application" .p12
+#   MACOS_CERT_PASSWORD     its export password
+#   MACOS_SIGN_IDENTITY     e.g. "Developer ID Application: Name (TEAMID)"
+#   APPLE_API_KEY_P8_BASE64 base64 of an App Store Connect API key (.p8)
+#   APPLE_API_KEY_ID        that key's ID
+#   APPLE_API_ISSUER_ID     its issuer ID
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for a dry-run build (no release is created)
+        required: true
+        default: 0.0.0-dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libvulkan-dev libfontconfig-dev libfreetype-dev libdbus-1-dev pkg-config
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-check
+          save-if: false
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+      - name: Contract oracle
+        run: bash scripts/check.sh spec
+
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-amd64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: macos-latest, target: macos-universal }
+          - { os: windows-latest, target: windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from the tag
+        shell: bash
+        run: |
+          v="${VERSION#v}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          # First `version =` in the root manifest is [workspace.package].
+          V="$v" perl -0pi -e 's/^version = "[^"]*"$/version = "$ENV{V}"/m' Cargo.toml
+          cargo metadata --format-version 1 > /dev/null
+          grep -m1 '^version = ' Cargo.toml
+
+      - name: GPUI system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libvulkan-dev libfontconfig-dev libfreetype-dev libdbus-1-dev pkg-config
+
+      - run: rustup toolchain install
+      - name: Second macOS architecture
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p out
+          if [ "$RUNNER_OS" = macOS ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.0
+            cargo build --release --locked -p clipdeck-app --target aarch64-apple-darwin
+            cargo build --release --locked -p clipdeck-app --target x86_64-apple-darwin
+            lipo -create -output out/clipdeck \
+              target/aarch64-apple-darwin/release/clipdeck target/x86_64-apple-darwin/release/clipdeck
+            lipo -info out/clipdeck
+          elif [ "$RUNNER_OS" = Windows ]; then
+            cargo build --release --locked -p clipdeck-app
+            cp target/release/clipdeck.exe out/
+          else
+            cargo build --release --locked -p clipdeck-app
+            cp target/release/clipdeck out/
+          fi
+          # tar keeps the executable bit across the artifact round trip.
+          tar -C out -cf binary.tar .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: binary.tar
+          if-no-files-found: error
+
+  package-linux:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-linux-${{ matrix.arch }}
+          path: bin
+      - name: Package
+        run: |
+          tar -C bin -xf bin/binary.tar
+          scripts/release/package-linux.sh bin/clipdeck "${VERSION#v}" ${{ matrix.arch }} dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  package-windows:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-windows-x86_64
+          path: bin
+      - name: Package
+        shell: pwsh
+        run: |
+          tar -C bin -xf bin/binary.tar
+          $v = $env:VERSION.TrimStart('v')
+          $name = "clipdeck-v$v-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "stage/$name", dist | Out-Null
+          Copy-Item bin/clipdeck.exe "stage/$name/"
+          Copy-Item LICENSE "stage/$name/LICENSE.txt"
+          "ClipDeck $v for Windows (x86_64)`r`n`r`nRun clipdeck.exe. The executable is not code-signed yet, so SmartScreen may warn on first launch." | Set-Content "stage/$name/README.txt"
+          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  package-macos:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-macos-universal
+          path: bin
+      - name: Bundle, sign, notarize
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          tar -C bin -xf bin/binary.tar
+          v="${VERSION#v}"
+          mkdir -p build dist
+          scripts/release/bundle-macos.sh bin/clipdeck "$v" build
+          name="clipdeck-v$v-macos-universal"
+          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$APPLE_API_KEY_P8_BASE64" ]; then
+            scripts/release/sign-macos.sh build/ClipDeck.app "dist/$name.dmg"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "::error::Developer ID secrets are missing; refusing to publish an unsigned macOS build"
+            exit 1
+          else
+            echo "::warning::No signing secrets: dry run ships an ad-hoc signed zip"
+            ditto -c -k --keepParent build/ClipDeck.app "dist/$name-unsigned.zip"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-macos-universal
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, package-linux, package-windows, package-macos]
+    # Tag pushes only, and only once tests pass; publishes whatever platforms
+    # packaged. Never runs for a manual dry run.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.check.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          ls dist/* >/dev/null 2>&1 || { echo "nothing packaged" >&2; exit 1; }
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: Create or update the release
+        run: |
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            notes="docs/releases/$TAG.md"
+            if [ -f "$notes" ]; then
+              gh release create "$TAG" --verify-tag $pre --title "ClipDeck $TAG" --notes-file "$notes"
+            else
+              gh release create "$TAG" --verify-tag $pre --title "ClipDeck $TAG" --generate-notes
+            fi
+          fi
+          gh release upload "$TAG" dist/* --clobber

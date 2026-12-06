@@ -143,6 +143,12 @@ run under `Xvfb` with `mesa-vulkan-drivers` (lavapipe), set `CLIPDECK_DUMP_UI`
 and stage the scene with `CLIPDECK_DUMP_STATE` and `CLIPDECK_DUMP_SECTION` (`CLIPDECK_DUMP_TEXT=search|card` stages a
 text selection with its menu), then capture the X root window.
 
+Release CI: `.github/workflows/release.yml` builds Linux (amd64/arm64 tar + deb),
+Windows (zip) and macOS (universal, Developer ID signed + notarized dmg) and
+publishes only on a pushed `v*` tag. Pushing a tag IS a release: never do it
+unless the user says so. `workflow_dispatch` is a publish-free dry run.
+Packaging scripts live in `scripts/release/`, macOS bundle data in `packaging/macos/`.
+
 ## Build, test, verify
 
 1. `cargo test --workspace` (in `apps/linux/`) — must be 0 failures before any
