@@ -23,11 +23,12 @@ pub struct Effects {
     pub configure_encryption: Option<bool>,
     pub restart_for_encryption: bool,
     pub capture_completed: bool,
+    pub shortcut: Option<String>,
 }
 
 impl Effects {
     pub fn none() -> Self {
-        Effects { writes: vec![], hooks: vec![], sound: None, hidden: false, open_keyboard_settings: false, watching: None, configure_encryption: None, restart_for_encryption: false, capture_completed: false }
+        Effects { writes: vec![], hooks: vec![], sound: None, hidden: false, open_keyboard_settings: false, watching: None, configure_encryption: None, restart_for_encryption: false, capture_completed: false, shortcut: None }
     }
 }
 
@@ -196,7 +197,16 @@ impl AppState {
 
     pub fn add_pinboard(&mut self) -> Effects {
         let name = format!("Pinboard {}", self.store.pinboards.len() + 1);
-        self.store.add_pinboard(&name);
+        self.add_named_pinboard(&name)
+    }
+
+    /// Creates a board with a user-chosen name; blank names are rejected.
+    pub fn add_named_pinboard(&mut self, name: &str) -> Effects {
+        let name = name.trim();
+        if name.is_empty() {
+            return Effects::none();
+        }
+        self.store.add_pinboard(name);
         self.bump();
         Effects::none()
     }
@@ -264,8 +274,7 @@ impl AppState {
                     s.launch_at_login = !s.launch_at_login;
                     let on = s.launch_at_login;
                     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-                    clipdeck_core::apply_login_item_linux(on, &exe, &home).ok();
+                    crate::autostart::apply(on, &exe).ok();
                 }
                 _ => {}
             }
@@ -275,6 +284,36 @@ impl AppState {
         if key == "watch" {
             effects.watching = Some(self.store.settings.watch_enabled);
         }
+        effects
+    }
+
+    /// Commits a Settings draft (behavior.md §13.3 Save). Returns the effects
+    /// of fields whose change needs a worker: watching, shortcut, autostart.
+    pub fn apply_settings(&mut self, mut next: Settings) -> Effects {
+        next.max_items = next.max_items.clamp(1, 100_000);
+        if !matches!(next.stack_direction.as_str(), "fifo" | "lifo") {
+            next.stack_direction = self.store.settings.stack_direction.clone();
+        }
+        if !matches!(next.theme.as_str(), "dark" | "light" | "system") {
+            next.theme = self.store.settings.theme.clone();
+        }
+        let previous = std::mem::replace(&mut self.store.settings, next);
+        let current = &self.store.settings;
+        let mut effects = Effects::none();
+        if previous.watch_enabled != current.watch_enabled {
+            effects.watching = Some(current.watch_enabled);
+        }
+        if previous.shortcut != current.shortcut {
+            effects.shortcut = Some(current.shortcut.clone());
+        }
+        if previous.launch_at_login != current.launch_at_login {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::autostart::apply(current.launch_at_login, &exe).ok();
+        }
+        if previous.sync_directory != current.sync_directory {
+            self.sync = SyncStore::new(if self.privacy.encrypted { "" } else { &current.sync_directory });
+        }
+        self.bump();
         effects
     }
 
@@ -292,6 +331,39 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_draft_commit_reports_worker_changes_and_rejects_bad_values() {
+        let root = std::env::temp_dir().join(format!("clipdeck-draft-{}", clipdeck_core::store::uuid_v4ish()));
+        let mut app = AppState::open(&root);
+        let mut draft = app.settings().clone();
+        draft.launch_at_login = app.settings().launch_at_login;
+        draft.watch_enabled = !draft.watch_enabled;
+        draft.shortcut = "CommandOrControl+Alt+V".into();
+        draft.theme = "neon".into();
+        draft.stack_direction = "sideways".into();
+        draft.max_items = 0;
+        let before = app.settings().clone();
+        let effects = app.apply_settings(draft.clone());
+        assert_eq!(effects.watching, Some(draft.watch_enabled));
+        assert_eq!(effects.shortcut.as_deref(), Some("CommandOrControl+Alt+V"));
+        assert_eq!(app.settings().theme, before.theme);
+        assert_eq!(app.settings().stack_direction, before.stack_direction);
+        assert_eq!(app.settings().max_items, 1);
+        assert!(app.apply_settings(app.settings().clone()).watching.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn named_boards_reject_blank_names() {
+        let root = std::env::temp_dir().join(format!("clipdeck-board-{}", clipdeck_core::store::uuid_v4ish()));
+        let mut app = AppState::open(&root);
+        app.add_named_pinboard("   ");
+        assert!(app.store.pinboards.is_empty());
+        app.add_named_pinboard(" Work ");
+        assert_eq!(app.store.pinboards[0].name, "Work");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn history_is_not_recorded_before_the_privacy_choice() {

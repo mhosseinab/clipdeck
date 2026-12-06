@@ -3,6 +3,7 @@
 //! only send `AppEvent`s through `events::channel`, and the UI applies them on
 //! its main thread through one dispatcher. Nothing here depends on GPUI.
 
+pub mod autostart;
 pub mod events;
 pub mod hotkey;
 pub mod page_loader;

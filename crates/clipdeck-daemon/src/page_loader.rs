@@ -1,7 +1,7 @@
 //! One read-only SQLite worker. At most one request is in flight; the UI keeps
 //! only its newest pending query and applies replies through AppEvent.
 use crate::events::AppEvent;
-use clipdeck_core::{ClipFilter, EncryptionKey, StoreReader, PAGE_SIZE};
+use clipdeck_core::{ClipFilter, ItemType, EncryptionKey, StoreReader, PAGE_SIZE};
 use std::{path::PathBuf, sync::mpsc::{sync_channel, SyncSender}};
 use crate::events::EventLoopProxy;
 
@@ -11,6 +11,8 @@ pub struct PageRequest {
     pub query: String,
     pub filter: ClipFilter,
     pub offset: usize,
+    /// Type chip filter (empty = all types).
+    pub kinds: Vec<ItemType>,
 }
 
 pub fn spawn(path: PathBuf, key: Option<EncryptionKey>, events: EventLoopProxy<AppEvent>) -> SyncSender<PageRequest> {
@@ -19,7 +21,7 @@ pub fn spawn(path: PathBuf, key: Option<EncryptionKey>, events: EventLoopProxy<A
         let reader = StoreReader::open_with_key(&path, key.as_ref()).map_err(|error| format!("Cannot read clipboard history: {error}"));
         for request in rx {
             let page = match &reader {
-                Ok(reader) => reader.page(&request.query, &request.filter, request.offset, PAGE_SIZE)
+                Ok(reader) => reader.page_kinds(&request.query, &request.filter, &request.kinds, request.offset, PAGE_SIZE)
                     .map_err(|error| format!("Cannot read clipboard history: {error}")),
                 Err(error) => Err(error.clone()),
             };

@@ -82,10 +82,14 @@ pub enum AppEvent {
     Delete { id: String },
     Pin { id: String, pinned: bool },
     NewPinboard,
+    /// Create a board named in the New board dialog.
+    AddPinboard { name: String },
     DeletePinboard { id: String },
     RenamePinboard { id: String, name: String },
     MoveToPinboard { id: String, pinboard_id: Option<String> },
     SaveEdit { id: String, content: String },
     SetShortcut { accel: String },
     ToggleSetting { key: &'static str },
+    /// Commit the Settings window draft.
+    ApplySettings { settings: Box<clipdeck_core::Settings> },
 }

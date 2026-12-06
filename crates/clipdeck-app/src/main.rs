@@ -1,6 +1,7 @@
 //! ClipDeck composition root: CLI dispatch and GPUI application start.
 
 mod app;
+mod logic;
 
 use clipdeck_daemon::profile;
 use std::path::Path;
