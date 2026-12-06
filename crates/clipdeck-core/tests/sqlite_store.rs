@@ -416,3 +416,20 @@ fn any_unicode_clipboard_text_round_trips_byte_identical() {
         assert!(page.items.iter().any(|i| i.id == id), "search finds {needle:?}");
     }
 }
+
+/// macOS temp and many home setups reach the profile through a symlinked
+/// parent (/var -> /private/var). The database file itself must still never
+/// be a symlink, but a linked parent directory has to work.
+#[cfg(unix)]
+#[test]
+fn profile_under_symlinked_parent_directory_opens() {
+    let real = Profile::new();
+    let alias = std::env::temp_dir().join(format!("clipdeck-alias-{}", clipdeck_core::store::uuid_v4ish()));
+    std::os::unix::fs::symlink(&real.0, &alias).unwrap();
+    let profile = alias.join("store");
+    let result = Store::try_open(&profile);
+    let _ = std::fs::remove_file(&alias);
+    let mut store = result.expect("open through a symlinked parent");
+    store.add_item(item(1, "linked parent"));
+    assert_eq!(store.find("clip-1").unwrap().content, "linked parent");
+}

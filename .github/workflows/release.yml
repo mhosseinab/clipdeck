@@ -72,7 +72,7 @@ jobs:
         with:
           shared-key: release-check-${{ matrix.os }}
       - name: Workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Contract oracle
         if: runner.os == 'Linux'
         run: bash scripts/check.sh spec

@@ -99,7 +99,20 @@ pub fn open_connection(
             Err(error) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
         }
     }
-    let connection = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    // SQLITE_OPEN_NOFOLLOW rejects a symlink anywhere in the path, and macOS
+    // reaches temp and some homes through one (/var -> /private/var). Resolve
+    // the parent directory; NOFOLLOW still refuses a linked database file.
+    #[cfg(unix)]
+    let resolved = match (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+            .join(name),
+        _ => path.to_path_buf(),
+    };
+    #[cfg(not(unix))]
+    let resolved = path.to_path_buf();
+    let connection = Connection::open_with_flags(&resolved, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     if let Some(key) = key {
         let version: String =
             connection.query_row("PRAGMA cipher_version", [], |row| row.get(0))?;
