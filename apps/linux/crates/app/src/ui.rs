@@ -15,6 +15,7 @@ use crate::state::{AppState, Effects};
 use crate::presentation::Presenter;
 use crate::tray::{self, TrayView};
 use crate::worker::WorkerCmd;
+use crate::text_edit::{sanitize, TextBuffer, TextTarget};
 use clipdeck_core::{record_accel, ClipFilter, ClipItem, ItemPage, KeyPress, Pinboard, PAGE_SIZE};
 use crate::page_loader::{self, PageRequest};
 use std::sync::mpsc::{Sender, SyncSender, TrySendError};
@@ -64,11 +65,15 @@ enum Hit {
     ToggleDeleteHistory,
     Toggle(&'static str),
     ShortcutCapture,
+    TextField(TextTarget),
 }
+
+/// Single-line inputs keep at most this many pasted chars.
+const MAX_SINGLE_LINE_PASTE: usize = 4096;
 
 #[derive(Debug, Clone)]
 enum Dialog {
-    Rename { id: String, draft: String, select_all: bool },
+    Rename { id: String, draft: TextBuffer },
     Move { item_id: String, scroll: usize },
     ConfirmDelete { target: DeleteTarget },
 }
@@ -109,6 +114,31 @@ impl DropFeedback {
     }
 }
 
+/// One frame's geometry of a drawn text input: each visible line's first char
+/// index and its visible text.
+#[derive(Debug, Clone)]
+struct TextFieldGeom {
+    target: TextTarget,
+    x: f32,
+    y: f32,
+    px: f32,
+    line_h: f32,
+    lines: Vec<(usize, String)>,
+}
+
+/// The visible line under `y`, clamped to the first/last line.
+fn text_line_at(lines: &[(usize, String)], top: f32, line_h: f32, y: f32) -> Option<(usize, &str)> {
+    if lines.is_empty() { return None; }
+    let row = (((y - top) / line_h).floor().max(0.0) as usize).min(lines.len() - 1);
+    lines.get(row).map(|(start, text)| (*start, text.as_str()))
+}
+
+fn selected_all(text: &str) -> TextBuffer {
+    let mut buf = TextBuffer::new(text);
+    buf.select_all();
+    buf
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PageKey { query: String, filter: ClipFilter, offset: usize, generation: u64 }
 
@@ -127,10 +157,18 @@ pub struct Ui {
     window: Option<Arc<Window>>,
     surface: Option<Presenter>,
     // view state
-    query: String,
+    query: TextBuffer,
     selected: usize,
     filter: usize,
-    editing: Option<(String, String)>,
+    editing: Option<(String, TextBuffer)>,
+    /// Text-input geometry registered by this frame's draw, for click mapping.
+    text_fields: Vec<TextFieldGeom>,
+    /// Text input under an active mouse selection drag.
+    text_drag: Option<TextTarget>,
+    /// Last text-field press (target, time, position, click count).
+    last_text_click: Option<(TextTarget, std::time::Instant, (f32, f32), u8)>,
+    /// Latest paste request; older answers are dropped.
+    paste_token: u64,
     dialog: Option<Dialog>,
     drag: Option<CardDrag>,
     drop_feedback: Option<DropFeedback>,
@@ -178,10 +216,14 @@ pub fn run(
         thumbnails: ThumbnailCache::default(),
         window: None,
         surface: None,
-        query: String::new(),
+        query: TextBuffer::default(),
         selected: 0,
         filter: 0,
         editing: None,
+        text_fields: Vec::new(),
+        text_drag: None,
+        last_text_click: None,
+        paste_token: 0,
         dialog: None,
         drag: None,
         drop_feedback: None,
@@ -348,6 +390,22 @@ impl Ui {
                 self.dialog = None;
                 self.app.move_to_pinboard(&id, pinboard_id.as_deref())
             }
+            AppEvent::CopyText { text } => {
+                let mut fx = Effects::none();
+                fx.writes.push((crate::events::WritePayload::Text(text), WritePurpose::Copy));
+                fx
+            }
+            AppEvent::Pasted { target, token, text } => {
+                if token == self.paste_token && self.focused_text() == Some(target) {
+                    let multiline = target == TextTarget::Editor;
+                    let mut text = sanitize(&text, multiline);
+                    if !multiline {
+                        text = text.chars().take(MAX_SINGLE_LINE_PASTE).collect();
+                    }
+                    self.edit_text(target, |b| b.insert(&text));
+                }
+                Effects::none()
+            }
             AppEvent::SaveEdit { id, content } => {
                 self.editing = None;
                 self.app.save_edit(&id, &content)
@@ -370,6 +428,9 @@ impl Ui {
     /// Execute one Effects bundle: the only place side effects happen.
     fn run_effects(&mut self, fx: Effects) {
         if fx.capture_completed { self.worker_tx.send(WorkerCmd::CaptureHandled).ok(); }
+        if let Some((target, token)) = fx.read_text {
+            self.worker_tx.send(WorkerCmd::ReadText { target, token }).ok();
+        }
         if let Some(watching) = fx.watching {
             self.worker_tx.send(WorkerCmd::SetWatching(watching && self.app.privacy.configured)).ok();
         }
@@ -442,16 +503,16 @@ impl Ui {
         // Half-page strides leave a prefetched margin around page boundaries.
         let first = (self.scroll_x / 241.0).max(0.0) as usize;
         let offset = first / (PAGE_SIZE / 2) * (PAGE_SIZE / 2);
-        let key = PageKey { query: self.query.clone(), filter: filter.clone(), offset, generation: self.app.generation };
+        let key = PageKey { query: self.query.text().to_string(), filter: filter.clone(), offset, generation: self.app.generation };
         if self.page_tx.is_some() && self.page_key.as_ref() == Some(&key) { return; }
         self.page_key = Some(key);
         self.page_token = self.page_token.wrapping_add(1);
         self.page_error = None;
         if self.page_tx.is_some() {
             self.items.clear();
-            self.hits.clear();
+            self.clear_hits();
         }
-        let request = PageRequest { token: self.page_token, query: self.query.clone(), filter, offset };
+        let request = PageRequest { token: self.page_token, query: self.query.text().to_string(), filter, offset };
         if self.page_tx.is_none() {
             // Fixture UIs have no event loop. The same bounded query is applied
             // synchronously so interaction tests exercise real persisted data.
@@ -502,7 +563,7 @@ impl Ui {
                 }
                 Err(error) => self.page_error = Some(error),
             }
-            if changed_cards { self.hits.clear(); }
+            if changed_cards { self.clear_hits(); }
             self.request_redraw();
         }
         if self.page_inflight.is_none() {
@@ -517,7 +578,7 @@ impl Ui {
     fn begin_edit(&mut self, global_index: usize) {
         let Some(id) = self.item_at(global_index).map(|item| item.id.clone()) else { return };
         if let Some(item) = self.app.store.find(&id) {
-            self.editing = Some((item.id, item.content));
+            self.editing = Some((item.id, TextBuffer::new(item.content)));
             self.request_redraw();
         }
     }
@@ -537,7 +598,7 @@ impl Ui {
         if std::env::var_os("CLIPDECK_DUMP_UI").is_some() && self.dialog.is_none() {
             self.dialog = match std::env::var("CLIPDECK_DUMP_BOARD_DIALOG").as_deref() {
                 Ok("rename") => self.pinboards.first().map(|board| Dialog::Rename {
-                    id: board.id.clone(), draft: board.name.clone(), select_all: true,
+                    id: board.id.clone(), draft: selected_all(&board.name),
                 }),
                 Ok("move") => self.items.first().map(|item| Dialog::Move {
                     item_id: item.id.clone(), scroll: 0,
@@ -553,6 +614,18 @@ impl Ui {
                 } }),
                 _ => None,
             };
+            // Text-selection QA: stage a selection and caret without injected input.
+            match std::env::var("CLIPDECK_DUMP_TEXT").as_deref() {
+                Ok("search") => {
+                    self.query = TextBuffer::new("clip deck");
+                    self.query.select_range(5, 9);
+                }
+                Ok("edit") if self.editing.is_none() => {
+                    self.begin_edit(self.selected);
+                    if let Some((_, buf)) = &mut self.editing { buf.select_range(0, buf.len().min(5)); }
+                }
+                _ => {}
+            }
             if self.drop_feedback.is_none() && std::env::var("CLIPDECK_DUMP_BOARD_DIALOG").as_deref() == Ok("drop") {
                 self.drop_feedback = self.pinboards.first().map(|board| DropFeedback { board_id: board.id.clone(), started: std::time::Instant::now() });
             }
@@ -578,7 +651,7 @@ impl Ui {
         self.stack_open = false;
         self.mouse = None;
         self.last_card_click = None;
-        self.hits.clear();
+        self.clear_hits();
     }
 
     fn request_redraw(&self) {
@@ -717,10 +790,6 @@ impl Ui {
         }
         if self.privacy_prompt { return; }
         if self.settings && !self.capture { return; }
-        if self.dialog.is_some() {
-            self.handle_key_action(route_key(&ev.logical_key, ctrl, shift));
-            return;
-        }
         if self.capture {
             if let Key::Named(NamedKey::Escape) = ev.logical_key {
                 self.capture = false;
@@ -735,46 +804,24 @@ impl Ui {
             return;
         }
 
+        if let Some(target) = self.focused_text() {
+            if self.text_key(target, &ev.logical_key, ev.text.as_deref(), ctrl, shift) {
+                return;
+            }
+        }
+        if self.dialog.is_some() {
+            self.handle_key_action(route_key(&ev.logical_key, ctrl, shift));
+            return;
+        }
+
         if self.editing.is_some() {
-            match &ev.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.editing = None;
-                    self.request_redraw();
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if let Some((id, content)) = self.editing.take() {
-                        self.apply(AppEvent::SaveEdit { id, content });
-                    }
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    if let Some((_, draft)) = &mut self.editing {
-                        draft.pop();
-                    }
-                    self.request_redraw();
-                }
-                Key::Character(c) => {
-                    if let Some((_, draft)) = &mut self.editing {
-                        draft.push_str(c);
-                    }
-                    self.request_redraw();
-                }
-                _ => {}
+            if ev.logical_key == Key::Named(NamedKey::Enter) {
+                self.save_edit();
             }
             return;
         }
 
         let action = route_key(&ev.logical_key, ctrl, shift);
-        if action == KeyAction::Ignore && !ctrl {
-            if let Some(text) = &ev.text {
-                let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !text.is_empty() {
-                    self.query.push_str(&text);
-                    self.selected = 0; self.scroll_x = 0.0;
-                    self.refresh();
-                    self.request_redraw();
-                }
-            }
-        }
         self.handle_key_action(action);
     }
 
@@ -782,7 +829,7 @@ impl Ui {
         self.settings = false;
         self.capture = false;
         self.settings_notice = None;
-        self.hits.clear();
+        self.clear_hits();
         self.request_redraw();
     }
 
@@ -836,18 +883,22 @@ impl Ui {
                 self.begin_edit(self.selected);
             }
             KeyAction::QueryPop => {
-                self.query.pop();
+                self.query.backspace();
                 self.selected = 0; self.scroll_x = 0.0;
                 self.refresh();
                 self.request_redraw();
             }
             KeyAction::QueryPush(s) => {
-                self.query.push_str(&s);
+                self.query.insert(&sanitize(&s, false));
                 self.selected = 0; self.scroll_x = 0.0;
                 self.refresh();
                 self.request_redraw();
             }
-            KeyAction::Ignore | KeyAction::SelectAll => {}
+            KeyAction::SelectAll => {
+                self.query.select_all();
+                self.request_redraw();
+            }
+            KeyAction::Ignore => {}
         }
     }
 
@@ -877,6 +928,12 @@ impl Ui {
     fn pointer_pressed(&mut self) {
         let Some((x, y)) = self.mouse else { return };
         self.drag = None;
+        self.text_drag = None;
+        if let Some(Hit::TextField(target)) = self.hit_at(x, y) {
+            self.last_card_click = None;
+            self.text_press(target, x, y);
+            return;
+        }
         if self.dialog.is_none() && self.editing.is_none() && !self.settings {
             if let Some(Hit::Select(i)) = self.hit_at(x, y) {
                 if let Some(id) = self.item_at(i).map(|item| item.id.clone()) {
@@ -901,6 +958,12 @@ impl Ui {
 
     fn pointer_moved(&mut self, x: f32, y: f32) {
         self.mouse = Some((x, y));
+        if let Some(target) = self.text_drag {
+            if let Some(idx) = self.text_index_at(target, x, y) {
+                self.edit_text(target, |b| b.set_caret(idx, true));
+            }
+            return;
+        }
         let target = self.sidebar_board_at(x, y);
         if let Some(drag) = &mut self.drag {
             let dx = x - drag.start.0;
@@ -915,6 +978,7 @@ impl Ui {
     }
 
     fn pointer_released(&mut self) {
+        self.text_drag = None;
         let Some(drag) = self.drag.take() else { return };
         if drag.active {
             self.last_card_click = None;
@@ -981,6 +1045,7 @@ impl Ui {
                 self.request_redraw();
             }
             Hit::CloseWindow => self.apply(AppEvent::Hide),
+            Hit::TextField(_) => {}
             Hit::StackToggle => {
                 self.stack_open = !self.stack_open;
                 self.request_redraw();
@@ -995,7 +1060,7 @@ impl Ui {
             }
             Hit::SaveEdit => {
                 if let Some((id, content)) = self.editing.take() {
-                    self.apply(AppEvent::SaveEdit { id, content });
+                    self.apply(AppEvent::SaveEdit { id, content: content.into_text() });
                 }
             }
             Hit::CancelEdit => {
@@ -1005,7 +1070,7 @@ impl Ui {
             Hit::RenamePinboard(i) => {
                 if let Some(board) = self.pinboards.get(i) {
                     self.dialog = Some(Dialog::Rename {
-                        id: board.id.clone(), draft: board.name.clone(), select_all: true,
+                        id: board.id.clone(), draft: selected_all(&board.name),
                     });
                     self.settings = false;
                     self.editing = None;
@@ -1097,9 +1162,9 @@ impl Ui {
     }
 
     fn save_board_name(&mut self) {
-        if let Some(Dialog::Rename { id, draft, .. }) = self.dialog.clone() {
-            if !draft.trim().is_empty() {
-                self.apply(AppEvent::RenamePinboard { id, name: draft });
+        if let Some(Dialog::Rename { id, draft }) = self.dialog.clone() {
+            if !draft.text().trim().is_empty() {
+                self.apply(AppEvent::RenamePinboard { id, name: draft.into_text() });
             }
         }
     }
@@ -1109,18 +1174,11 @@ impl Ui {
             self.save_board_name();
             return;
         }
-        if let Some(Dialog::Rename { draft, select_all, .. }) = &mut self.dialog {
+        if let Some(Dialog::Rename { draft, .. }) = &mut self.dialog {
             match action {
-                KeyAction::SelectAll => *select_all = true,
-                KeyAction::QueryPush(text) => {
-                    if *select_all { draft.clear(); }
-                    *select_all = false;
-                    draft.extend(text.chars().filter(|c| !c.is_control()));
-                }
-                KeyAction::QueryPop => {
-                    if *select_all { draft.clear(); } else { draft.pop(); }
-                    *select_all = false;
-                }
+                KeyAction::SelectAll => draft.select_all(),
+                KeyAction::QueryPush(text) => draft.insert(&sanitize(&text, false)),
+                KeyAction::QueryPop => draft.backspace(),
                 _ => {}
             }
             self.request_redraw();
@@ -1147,6 +1205,183 @@ impl Ui {
 
     fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Hit) {
         self.hits.push((x, y, w, h, action));
+    }
+
+    fn clear_hits(&mut self) {
+        self.hits.clear();
+        self.text_fields.clear();
+    }
+
+    /// Draw an editable text input with selection highlight and caret, and
+    /// register its geometry so clicks map to char positions. Single-line
+    /// inputs scroll horizontally to keep the caret visible; multi-line inputs
+    /// wrap and scroll vertically.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_input(&mut self, f: &Fonts, pm: &mut Pixmap, target: TextTarget, x: f32, y: f32, w: f32,
+        px: f32, max_lines: usize, color: [u8; 4]) {
+        let Some(buf) = self.text_buf(target).cloned() else { return };
+        let focused = self.focused_text() == Some(target);
+        let max_lines = max_lines.max(1);
+        let line_h = px * LINE_ADVANCE;
+        let chars: Vec<char> = buf.text().chars().collect();
+        let spans = if max_lines > 1 { f.wrap_spans(w, px, buf.text()) } else { vec![(0, chars.len())] };
+        let caret = buf.caret();
+        let caret_line = spans.iter().rposition(|(a, _)| *a <= caret).unwrap_or(0);
+        let first = (caret_line + 1).saturating_sub(max_lines);
+        let selection = buf.selection();
+        let mut lines = Vec::new();
+        for (row, &(a, b)) in spans.iter().enumerate().skip(first).take(max_lines) {
+            let ly = y + (row - first) as f32 * line_h;
+            let mut start = a;
+            if max_lines == 1 {
+                while start < caret && f.width(px, &chars[start..caret].iter().collect::<String>(), Face::Regular) > w - 2.0 {
+                    start += 1;
+                }
+            }
+            let rest: String = chars[start..b].iter().collect();
+            let mut end = start + f.char_at_x(px, &rest, w + 1.0);
+            while end > start && f.prefix_width(px, &rest, end - start) > w + 0.5 { end -= 1; }
+            let text: String = chars[start..end].iter().collect();
+            if let Some((sa, sb)) = selection {
+                let (lo, hi) = (sa.max(start), sb.min(end));
+                if lo < hi {
+                    let x0 = x + f.prefix_width(px, &text, lo - start);
+                    let x1 = x + f.prefix_width(px, &text, hi - start);
+                    round_rect(pm, x0, ly, x1 - x0, line_h, 2.0, rgba(109, 149, 255, 110));
+                }
+            }
+            f.text(pm, x, ly + line_h * 0.5 + px * CENTER_BIAS, px, &text, Face::Regular, color);
+            if focused && row == caret_line && caret >= start && caret <= end {
+                let cx = (x + f.prefix_width(px, &text, caret - start)).round() + 0.5;
+                line(pm, cx, ly + 2.0, cx, ly + line_h - 2.0, rgba(238, 240, 246, 235));
+            }
+            lines.push((start, text));
+        }
+        let shown = lines.len().max(1) as f32;
+        self.text_fields.push(TextFieldGeom { target, x, y, px, line_h, lines });
+        self.hit(x - 6.0, y - 4.0, w + 12.0, shown.max(if max_lines > 1 { max_lines as f32 } else { 1.0 }) * line_h + 8.0, Hit::TextField(target));
+    }
+
+    /// Char position under (x, y) in a registered text input.
+    fn text_index_at(&self, target: TextTarget, x: f32, y: f32) -> Option<usize> {
+        let geom = self.text_fields.iter().rev().find(|g| g.target == target)?;
+        let (start, text) = text_line_at(&geom.lines, geom.y, geom.line_h, y)?;
+        Some(start + self.fonts.char_at_x(geom.px, text, x - geom.x))
+    }
+
+    fn focused_text(&self) -> Option<TextTarget> {
+        if self.privacy_prompt || self.settings || !self.visible { return None; }
+        match &self.dialog {
+            Some(Dialog::Rename { .. }) => Some(TextTarget::Rename),
+            Some(_) => None,
+            None if self.editing.is_some() => Some(TextTarget::Editor),
+            None => Some(TextTarget::Query),
+        }
+    }
+
+    fn text_buf(&self, target: TextTarget) -> Option<&TextBuffer> {
+        match target {
+            TextTarget::Query => Some(&self.query),
+            TextTarget::Editor => self.editing.as_ref().map(|(_, buf)| buf),
+            TextTarget::Rename => match &self.dialog { Some(Dialog::Rename { draft, .. }) => Some(draft), _ => None },
+        }
+    }
+
+    fn text_buf_mut(&mut self, target: TextTarget) -> Option<&mut TextBuffer> {
+        match target {
+            TextTarget::Query => Some(&mut self.query),
+            TextTarget::Editor => self.editing.as_mut().map(|(_, buf)| buf),
+            TextTarget::Rename => match &mut self.dialog { Some(Dialog::Rename { draft, .. }) => Some(draft), _ => None },
+        }
+    }
+
+    /// Apply a text change to `target`; search edits re-run the query.
+    fn edit_text(&mut self, target: TextTarget, edit: impl FnOnce(&mut TextBuffer)) {
+        let before = (target == TextTarget::Query).then(|| self.query.text().to_owned());
+        if let Some(buf) = self.text_buf_mut(target) { edit(buf); }
+        if before.is_some_and(|before| before != self.query.text()) {
+            self.selected = 0;
+            self.scroll_x = 0.0;
+            self.refresh();
+        }
+        self.request_redraw();
+    }
+
+    /// Editing keys for the focused input. Returns false for keys the input
+    /// leaves to the overlay: in search, ←/→ still move between cards, Del
+    /// without a text selection deletes the card and Ctrl+C without one
+    /// copies the selected card.
+    fn text_key(&mut self, target: TextTarget, key: &Key, text: Option<&str>, ctrl: bool, shift: bool) -> bool {
+        let query = target == TextTarget::Query;
+        let Some(buf) = self.text_buf(target) else { return false };
+        let has_selection = buf.selection().is_some();
+        match key {
+            Key::Character(c) if ctrl => match c.to_lowercase().as_str() {
+                "a" => self.edit_text(target, TextBuffer::select_all),
+                "c" if has_selection => self.copy_text(target, false),
+                "x" if has_selection => self.copy_text(target, true),
+                "v" => self.request_paste(target),
+                "c" | "x" => return !query,
+                _ => return false,
+            },
+            Key::Named(NamedKey::Backspace) => self.edit_text(target, TextBuffer::backspace),
+            Key::Named(NamedKey::Delete) if !query || has_selection => self.edit_text(target, TextBuffer::delete_forward),
+            Key::Named(NamedKey::Home) => self.edit_text(target, |b| b.home(shift)),
+            Key::Named(NamedKey::End) => self.edit_text(target, |b| b.end(shift)),
+            Key::Named(NamedKey::ArrowLeft) if !query || shift => self.edit_text(target, |b| b.move_left(shift)),
+            Key::Named(NamedKey::ArrowRight) if !query || shift => self.edit_text(target, |b| b.move_right(shift)),
+            Key::Named(NamedKey::Enter) if target == TextTarget::Editor && shift => self.edit_text(target, |b| b.insert("\n")),
+            _ if !ctrl => {
+                let Some(text) = text.filter(|t| !t.chars().any(char::is_control)) else { return false };
+                if text.is_empty() { return false; }
+                let text = text.to_owned();
+                self.edit_text(target, |b| b.insert(&text));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn copy_text(&mut self, target: TextTarget, cut: bool) {
+        let mut copied = None;
+        self.edit_text(target, |b| copied = if cut { b.cut() } else { b.selected_text().map(str::to_owned) });
+        if let Some(text) = copied {
+            self.apply(AppEvent::CopyText { text });
+        }
+    }
+
+    fn request_paste(&mut self, target: TextTarget) {
+        self.paste_token += 1;
+        let mut fx = Effects::none();
+        fx.read_text = Some((target, self.paste_token));
+        self.run_effects(fx);
+    }
+
+    fn save_edit(&mut self) {
+        if let Some((id, content)) = self.editing.take() {
+            self.apply(AppEvent::SaveEdit { id, content: content.into_text() });
+        }
+    }
+
+    /// Press inside a text input: place the caret (Shift extends), double
+    /// click selects a word, triple click the line; dragging extends.
+    fn text_press(&mut self, target: TextTarget, x: f32, y: f32) {
+        if self.focused_text() != Some(target) { return; }
+        let Some(idx) = self.text_index_at(target, x, y) else { return };
+        let now = std::time::Instant::now();
+        let count = match self.last_text_click {
+            Some((t, when, (px, py), n)) if t == target && now.duration_since(when) <= std::time::Duration::from_millis(400)
+                && (x - px).abs() <= 4.0 && (y - py).abs() <= 4.0 => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_text_click = Some((target, now, (x, y), count));
+        let shift = self.mods.contains(ModifiersState::SHIFT);
+        self.edit_text(target, |b| match count {
+            1 => b.set_caret(idx, shift),
+            2 => { let (a, z) = b.word_at(idx); b.select_range(a, z); }
+            _ => { let (a, z) = b.line_at(idx); b.select_range(a, z); }
+        });
+        self.text_drag = (count == 1).then_some(target);
     }
 
     /* ===================== rendering ===================== */
@@ -1182,7 +1417,7 @@ impl Ui {
         }
         self.view_w = w as f32;
         let mut pm = Pixmap::new(w, h).expect("pixmap");
-        self.hits.clear();
+        self.clear_hits();
         pm.fill(Color::from_rgba8(16, 18, 28, 255));
         round_rect(&mut pm, 6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0, 18.0, rgba(16, 18, 28, 255));
         stroke_round(&mut pm, 6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0, 18.0, rgba(255, 255, 255, 14), 1.0);
@@ -1252,9 +1487,11 @@ impl Ui {
 
         // topbar
         round_rect(pm, 196.0, 18.0, (w - 316.0 - 196.0).max(120.0), 34.0, 17.0, rgba(255, 255, 255, 16));
-        let q = if self.query.is_empty() { "Search history\u{2026}".to_string() } else { self.query.clone() };
-        let dim = if self.query.is_empty() { 130 } else { 235 };
-        f.text_l(pm, 212.0, 35.0, 13.0, &q, Face::Regular, rgba(238, 240, 246, dim));
+        let search_w = (w - 316.0 - 196.0).max(120.0) - 32.0;
+        if self.query.is_empty() {
+            f.text_l(pm, 212.0, 35.0, 13.0, "Search history\u{2026}", Face::Regular, rgba(238, 240, 246, 130));
+        }
+        self.draw_text_input(&f, pm, TextTarget::Query, 212.0, 35.0 - 13.0 * LINE_ADVANCE / 2.0, search_w, 13.0, 1, rgba(238, 240, 246, 235));
 
         let stacked = self.app.store.stacked_count();
         if stacked > 0 {
@@ -1358,7 +1595,7 @@ impl Ui {
     fn draw_dialog(&mut self, pm: &mut Pixmap, w: f32, h: f32) {
         let Some(dialog) = self.dialog.clone() else { return };
         let f = self.fonts.clone();
-        self.hits.clear(); // Dialogs own input; no card or sidebar click-through.
+        self.clear_hits(); // Dialogs own input; no card or sidebar click-through.
         round_rect(pm, 0.0, 0.0, w, h, 0.0, rgba(0, 0, 0, 165));
         self.hit(0.0, 0.0, w, h, Hit::CancelDialog);
         let rows = board_picker_rows(h).min(self.pinboards.len() + 1);
@@ -1373,15 +1610,11 @@ impl Ui {
         round_rect(pm, x, y, 360.0, panel_h, 14.0, rgba(28, 31, 45, 255));
         self.hit(x, y, 360.0, panel_h, Hit::DialogBackground);
         match dialog {
-            Dialog::Rename { draft, select_all, .. } => {
+            Dialog::Rename { draft, .. } => {
                 f.text_l(pm, x + 20.0, y + 25.0, 15.0, "Rename board", Face::Medium, rgba(238, 240, 246, 240));
                 round_rect(pm, x + 18.0, y + 47.0, 324.0, 36.0, 8.0, rgba(255, 255, 255, 18));
-                if select_all && !draft.is_empty() {
-                    round_rect(pm, x + 25.0, y + 54.0, f.width(14.0, &draft, Face::Regular).min(306.0), 22.0, 3.0, rgba(109, 149, 255, 100));
-                }
-                let text = f.layout_lines(304.0, 14.0, &draft, Face::Regular, 1).into_iter().next().unwrap_or_default();
-                f.text_l(pm, x + 28.0, y + 65.0, 14.0, &text, Face::Regular, rgba(238, 240, 246, 245));
-                let hint = if draft.trim().is_empty() { "Enter a board name" } else { "Type a name · Enter to save" };
+                self.draw_text_input(&f, pm, TextTarget::Rename, x + 28.0, y + 65.0 - 14.0 * LINE_ADVANCE / 2.0, 304.0, 14.0, 1, rgba(238, 240, 246, 245));
+                let hint = if draft.text().trim().is_empty() { "Enter a board name" } else { "Type a name · Enter to save" };
                 f.text_l(pm, x + 20.0, y + 100.0, 11.0, hint, Face::Regular, rgba(238, 240, 246, 150));
                 round_rect(pm, x + 238.0, y + 124.0, 102.0, 28.0, 8.0, rgba(109, 149, 255, 235));
                 f.text_c(pm, x + 289.0, y + 138.0, 12.0, "Save", Face::Medium, rgba(255, 255, 255, 255));
@@ -1454,7 +1687,9 @@ impl Ui {
         let mut card = Pixmap::new(228, 252).expect("drag card");
         card.fill(Color::from_rgba8(16, 18, 28, 255));
         let first_hit = self.hits.len();
+        let first_field = self.text_fields.len();
         self.draw_card_contents(&mut card, 0.0, 0.0, 228.0, 252.0, self.selected, &item);
+        self.text_fields.truncate(first_field);
         self.hits.truncate(first_hit); // The floating card must never intercept a drop.
         let Some(mut preview) = scale_box(&card, 171, 189) else { return };
         let path = rounded_path(0.0, 0.0, 171.0, 189.0, 11.0).expect("drag outline");
@@ -1475,6 +1710,7 @@ impl Ui {
         let Some(mut card) = Pixmap::new(w.ceil() as u32, h.ceil() as u32) else { return };
         card.fill(Color::from_rgba8(16, 18, 28, 255));
         let first_hit = self.hits.len();
+        let first_field = self.text_fields.len();
         self.draw_card_contents(&mut card, 0.0, 0.0, w, h, idx, item);
         if self.drag.as_ref().is_some_and(|drag| drag.active && drag.id == item.id) {
             round_rect(&mut card, 0.0, 0.0, w, h, 15.0, rgba(0, 0, 0, 100));
@@ -1483,7 +1719,12 @@ impl Ui {
         let right = (x + w).min(pm.width() as f32 - 30.0);
         if right <= left {
             self.hits.truncate(first_hit);
+            self.text_fields.truncate(first_field);
             return;
+        }
+        for field in &mut self.text_fields[first_field..] {
+            field.x += x;
+            field.y += y;
         }
         for (hx, hy, hw, _, _) in &mut self.hits[first_hit..] {
             let end = (*hx + x + *hw).min(right);
@@ -1517,11 +1758,14 @@ impl Ui {
 
         let py = y + 30.0;
         let ph = h - 66.0;
-        if let Some((id, draft)) = &self.editing {
-            if id == &item.id {
+        if self.editing.as_ref().is_some_and(|(id, _)| id == &item.id) {
+            {
                 round_rect(pm, x + 8.0, py, w - 16.0, ph, 10.0, rgba(0, 0, 0, 60));
                 stroke_round(pm, x + 8.0, py, w - 16.0, ph, 10.0, rgba(143, 176, 255, 230), 1.2);
-                f.wrap_lines(pm, x + 16.0, py + 8.0, w - 32.0, 11.0, draft, Face::Mono, fit_lines(ph - 42.0, 11.0));
+                let fonts = self.fonts.clone();
+                self.draw_text_input(&fonts, pm, TextTarget::Editor, x + 16.0, py + 8.0, w - 32.0, 11.0,
+                    fit_lines(ph - 42.0, 11.0), rgba(238, 240, 246, 220));
+                let f = &fonts;
                 round_rect(pm, x + 12.0, y + h - 30.0, 84.0, 22.0, 8.0, rgba(109, 149, 255, 235));
                 f.text_c(pm, x + 54.0, y + h - 19.0, 11.0, "Save", Face::Medium, rgba(255, 255, 255, 255));
                 self.hit(x + 12.0, y + h - 30.0, 84.0, 22.0, Hit::SaveEdit);
@@ -1909,7 +2153,7 @@ mod tests {
         ui.refresh();
         assert!(ui.items[0].content.len() < content.len(), "card retained the full large clip");
         ui.handle_key_action(KeyAction::EditSelected);
-        assert_eq!(ui.editing.as_ref().unwrap().1, content);
+        assert_eq!(ui.editing.as_ref().unwrap().1.text(), content);
     }
 
     #[test]
@@ -2096,7 +2340,7 @@ mod tests {
             app, events: None, privacy_prompt: false, privacy_busy: false, privacy_error: None, privacy_target: None, worker_tx, accel_tx,
             tray_view: Arc::new(RwLock::new(TrayView::default())),
             fonts: Fonts::bundled(), thumbnails: ThumbnailCache::default(), window: None, surface: None,
-            query: String::new(), selected: 0, filter: 0, editing: None, dialog: None, drag: None, drop_feedback: None,
+            query: TextBuffer::default(), selected: 0, filter: 0, editing: None, text_fields: Vec::new(), text_drag: None, last_text_click: None, paste_token: 0, dialog: None, drag: None, drop_feedback: None,
             settings: false, settings_notice: None, capture: false, wayland_session: true, stack_open: false, scroll_x: 0.0,
             view_w: W, visible: false, mods: ModifiersState::empty(), mouse: None, last_card_click: None,
             hits: vec![], items: vec![], pinboards: vec![],
@@ -2402,7 +2646,7 @@ mod tests {
             assert_eq!(pm.pixel(x, y).unwrap().alpha(), 0, "opaque window corner at {x},{y}");
         }
         assert_eq!(pm.pixel(620, 186).unwrap().alpha(), 255);
-        ui.dialog = Some(Dialog::Rename { id: "test".into(), draft: "Name".into(), select_all: true });
+        ui.dialog = Some(Dialog::Rename { id: "test".into(), draft: selected_all("Name") });
         let modal = ui.render_frame(W as u32, H as u32);
         assert_eq!(modal.pixel(7, 7).unwrap().alpha(), 0, "dialog filled rounded window corner");
     }
@@ -2475,7 +2719,7 @@ mod tests {
         let mut ui = fixture_ui();
         let board = ui.app.store.add_pinboard("Original");
         ui.refresh();
-        ui.dialog = Some(Dialog::Rename { id: board.id.clone(), draft: board.name.clone(), select_all: true });
+        ui.dialog = Some(Dialog::Rename { id: board.id.clone(), draft: selected_all(&board.name) });
         ui.handle_key_action(KeyAction::QueryPush("   ".into()));
         ui.handle_key_action(KeyAction::Activate { plain: false });
         assert_eq!(ui.app.store.pinboards[0].name, "Original");
@@ -2561,7 +2805,7 @@ mod tests {
         assert!(ui.visible && ui.settings && !ui.capture, "Escape should cancel shortcut recording first");
         ui.handle_key_action(KeyAction::Close);
         assert!(ui.visible && !ui.settings, "Escape should return to the clipboard");
-        assert_eq!(ui.editing.as_ref().map(|(_,draft)| draft.as_str()),Some("draft"));
+        assert_eq!(ui.editing.as_ref().map(|(_,draft)| draft.text()),Some("draft"));
         assert!(ui.hits.is_empty());
         ui.handle_key_action(KeyAction::Close);
         assert!(!ui.visible && ui.editing.is_none());
@@ -2794,5 +3038,141 @@ mod tests {
     #[test]
     fn escape_closes() {
         assert_eq!(route_key(&WinitKey::Named(NamedKey::Escape), false, false), KeyAction::Close);
+    }
+
+
+    fn type_text(ui: &mut Ui, target: TextTarget, text: &str) {
+        for c in text.chars() {
+            let s = c.to_string();
+            assert!(ui.text_key(target, &ch(&s), Some(&s), false, false));
+        }
+    }
+
+    fn written_texts(rx: &std::sync::mpsc::Receiver<WorkerCmd>) -> Vec<String> {
+        rx.try_iter().filter_map(|cmd| match cmd {
+            WorkerCmd::Write { payload: crate::events::WritePayload::Text(t), .. } => Some(t),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn search_typing_edits_at_the_caret_and_select_all_replaces() {
+        let mut ui = fixture_ui();
+        ui.visible = true;
+        assert_eq!(ui.focused_text(), Some(TextTarget::Query));
+        type_text(&mut ui, TextTarget::Query, "helo");
+        ui.text_key(TextTarget::Query, &WinitKey::Named(NamedKey::Home), None, false, false);
+        assert!(!ui.text_key(TextTarget::Query, &WinitKey::Named(NamedKey::ArrowRight), None, false, false),
+            "plain arrows in search must keep moving between cards");
+        ui.query.set_caret(3, false);
+        type_text(&mut ui, TextTarget::Query, "l");
+        assert_eq!(ui.query.text(), "hello");
+        assert!(ui.text_key(TextTarget::Query, &ch("a"), Some("\u{1}"), true, false));
+        type_text(&mut ui, TextTarget::Query, "x");
+        assert_eq!(ui.query.text(), "x");
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_text_selection_and_otherwise_falls_back_to_the_card() {
+        let (mut ui, rx) = fixture_ui_with_worker();
+        ui.visible = true;
+        type_text(&mut ui, TextTarget::Query, "needle");
+        assert!(!ui.text_key(TextTarget::Query, &ch("c"), None, true, false), "no selection: card copy handles Ctrl+C");
+        ui.query.select_range(0, 4);
+        assert!(ui.text_key(TextTarget::Query, &ch("c"), None, true, false));
+        assert_eq!(written_texts(&rx), vec!["need".to_string()]);
+        assert!(ui.text_key(TextTarget::Query, &ch("x"), None, true, false));
+        assert_eq!(written_texts(&rx), vec!["need".to_string()]);
+        assert_eq!(ui.query.text(), "le");
+    }
+
+    #[test]
+    fn delete_removes_the_card_unless_search_text_is_selected() {
+        let mut ui = fixture_ui();
+        ui.visible = true;
+        type_text(&mut ui, TextTarget::Query, "ab");
+        assert!(!ui.text_key(TextTarget::Query, &WinitKey::Named(NamedKey::Delete), None, false, false));
+        ui.query.select_all();
+        assert!(ui.text_key(TextTarget::Query, &WinitKey::Named(NamedKey::Delete), None, false, false));
+        assert!(ui.query.is_empty());
+    }
+
+    #[test]
+    fn paste_requests_go_to_the_worker_and_stale_answers_are_dropped() {
+        let (mut ui, rx) = fixture_ui_with_worker();
+        ui.visible = true;
+        assert!(ui.text_key(TextTarget::Query, &ch("v"), None, true, false));
+        let token = rx.try_iter().find_map(|cmd| match cmd {
+            WorkerCmd::ReadText { target: TextTarget::Query, token } => Some(token),
+            _ => None,
+        }).expect("paste request");
+        ui.apply(AppEvent::Pasted { target: TextTarget::Query, token: token - 1, text: "old".into() });
+        assert!(ui.query.is_empty(), "stale paste applied");
+        ui.apply(AppEvent::Pasted { target: TextTarget::Rename, token, text: "wrong".into() });
+        assert!(ui.query.is_empty(), "paste for an unfocused input applied");
+        ui.apply(AppEvent::Pasted { target: TextTarget::Query, token, text: "two\nlines\u{7}".into() });
+        assert_eq!(ui.query.text(), "two lines");
+    }
+
+    #[test]
+    fn editor_keeps_newlines_from_paste_and_shift_enter() {
+        let mut ui = fixture_ui();
+        ui.visible = true;
+        ui.editing = Some(("qa".into(), "ab".into()));
+        assert_eq!(ui.focused_text(), Some(TextTarget::Editor));
+        assert!(ui.text_key(TextTarget::Editor, &WinitKey::Named(NamedKey::ArrowLeft), None, false, false));
+        assert!(ui.text_key(TextTarget::Editor, &WinitKey::Named(NamedKey::Enter), Some("\r"), false, true));
+        assert_eq!(ui.editing.as_ref().unwrap().1.text(), "a\nb");
+        ui.paste_token = 7;
+        ui.apply(AppEvent::Pasted { target: TextTarget::Editor, token: 7, text: "x\r\ny".into() });
+        assert_eq!(ui.editing.as_ref().unwrap().1.text(), "a\nx\nyb");
+        assert!(ui.query.is_empty(), "editor keystrokes leaked into search");
+    }
+
+    #[test]
+    fn rename_dialog_owns_text_keys_and_starts_fully_selected() {
+        let mut ui = fixture_ui();
+        ui.visible = true;
+        ui.dialog = Some(Dialog::Rename { id: "b".into(), draft: selected_all("Board") });
+        assert_eq!(ui.focused_text(), Some(TextTarget::Rename));
+        type_text(&mut ui, TextTarget::Rename, "Wor");
+        ui.text_key(TextTarget::Rename, &WinitKey::Named(NamedKey::ArrowLeft), None, false, true);
+        type_text(&mut ui, TextTarget::Rename, "k");
+        let Some(Dialog::Rename { draft, .. }) = &ui.dialog else { panic!() };
+        assert_eq!(draft.text(), "Wok");
+        assert!(ui.query.is_empty());
+    }
+
+    #[test]
+    fn clicks_map_to_chars_and_multi_clicks_select_word_then_line() {
+        let mut ui = fixture_ui();
+        ui.visible = true;
+        ui.query = TextBuffer::new("alpha beta");
+        let f = ui.fonts.clone();
+        ui.text_fields.push(TextFieldGeom { target: TextTarget::Query, x: 100.0, y: 20.0, px: 13.0, line_h: 20.0,
+            lines: vec![(0, "alpha beta".into())] });
+        let x_of = |n: usize| 100.0 + f.prefix_width(13.0, "alpha beta", n);
+        assert_eq!(ui.text_index_at(TextTarget::Query, x_of(3), 25.0), Some(3));
+        assert_eq!(ui.text_index_at(TextTarget::Query, 5.0, 25.0), Some(0));
+        ui.text_press(TextTarget::Query, x_of(7), 25.0);
+        assert_eq!((ui.query.caret(), ui.text_drag), (7, Some(TextTarget::Query)));
+        ui.pointer_moved(x_of(10), 25.0);
+        assert_eq!(ui.query.selected_text(), Some("eta"));
+        ui.pointer_released();
+        ui.last_text_click = None;
+        ui.text_press(TextTarget::Query, x_of(7), 25.0);
+        ui.text_press(TextTarget::Query, x_of(7), 25.0);
+        assert_eq!(ui.query.selected_text(), Some("beta"));
+        ui.text_press(TextTarget::Query, x_of(7), 25.0);
+        assert_eq!(ui.query.selected_text(), Some("alpha beta"));
+    }
+
+    #[test]
+    fn text_line_at_clamps_rows() {
+        let lines = vec![(0, "ab".to_string()), (3, "cd".to_string())];
+        assert_eq!(text_line_at(&lines, 10.0, 15.0, 0.0), Some((0, "ab")));
+        assert_eq!(text_line_at(&lines, 10.0, 15.0, 26.0), Some((3, "cd")));
+        assert_eq!(text_line_at(&lines, 10.0, 15.0, 500.0), Some((3, "cd")));
+        assert_eq!(text_line_at(&[], 0.0, 15.0, 0.0), None);
     }
 }

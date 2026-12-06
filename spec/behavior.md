@@ -413,7 +413,14 @@ horizontal card strip with per-type previews, paste-stack panel, hints row,
 settings window. Linux keyboard: `←/→` select, `Enter` or double-click copy and
 close, `Shift+Enter` copy plain and close, `Ctrl+E` edit, `Ctrl+C` copy without
 closing, `Ctrl+S` stack, `Del` remove with confirmation, `Esc` returns from Settings or closes the clipboard overlay. Cards drag
-to sidebar boards. Removing from a board preserves History unless the user
+to sidebar boards. Text inputs (search, clip editor, board rename) have a
+caret and a selection: click places the caret, drag or `Shift` extends,
+double-click selects a word, triple-click the line; `Ctrl+A/C/X/V`, `Home/End`
+and `Backspace/Del` edit the focused input. In search, plain `←/→` still select
+cards, `Shift+←/→` extend the text selection, and `Ctrl+C`/`Del` act on the
+card unless search text is selected. In the editor `Shift+Enter` inserts a
+newline. Paste reads the clipboard through the clipboard worker; copying
+selected text writes it like any other copy. Removing from a board preserves History unless the user
 opts into deleting from History. Each card has a pin/unpin control. No synthetic
 input is used. External drag-out and manual card reordering are not implemented.
 The strip loads bounded pages of summaries around the visible position.

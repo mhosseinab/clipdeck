@@ -23,11 +23,13 @@ pub struct Effects {
     pub configure_encryption: Option<bool>,
     pub restart_for_encryption: bool,
     pub capture_completed: bool,
+    /// Paste request for a text input: (target, token).
+    pub read_text: Option<(crate::text_edit::TextTarget, u64)>,
 }
 
 impl Effects {
     pub fn none() -> Self {
-        Effects { writes: vec![], hooks: vec![], sound: None, hidden: false, open_keyboard_settings: false, watching: None, configure_encryption: None, restart_for_encryption: false, capture_completed: false }
+        Effects { writes: vec![], hooks: vec![], sound: None, hidden: false, open_keyboard_settings: false, watching: None, configure_encryption: None, restart_for_encryption: false, capture_completed: false, read_text: None }
     }
 }
 

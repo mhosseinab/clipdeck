@@ -1,0 +1,119 @@
+name: Release
+
+# Publishes ClipDeck for a `v*` tag as a GitHub release: a tag with a suffix
+# (`v2.2.0-beta.1`) becomes a pre-release, a plain `v2.2.0` a full release.
+# Nothing is published unless CI (`ci.yml`, run as the `check` job) passes.
+#
+#   check    — the same verification as CI
+#   package  — per architecture: tests, release build, .deb + tarball, payload checks
+#              (scripts/package.sh); refuses a tag that differs from the Cargo version
+#   publish  — create the release if it does not exist, attach every package and one
+#              combined SHA256SUMS. Tags only.
+#
+# A push that changes this file on any branch runs check + package as a dry run, so the
+# pipeline is proven before a tag depends on it. Re-running a failed job re-runs only
+# it and publish.
+#
+# Linux only: the app's windowing, clipboard and tray code target X11/Wayland.
+
+on:
+  push:
+    tags: ['v*']
+    branches: ['**']
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    name: package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tag names the release; the binary, .deb and AppStream metadata take their
+      # version from Cargo.toml. A mismatch would publish packages under the wrong name.
+      - name: Tag matches the Cargo version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' apps/linux/Cargo.toml | head -1)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || {
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version $version"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/linux
+          shared-key: release-${{ matrix.arch }}
+      - name: Install build and validation tools
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config desktop-file-utils appstream
+      - name: Install Debian packaging helper
+        run: cargo install cargo-deb --version 3.8.0 --locked
+      - name: Test, build and verify packages
+        run: bash scripts/package.sh
+
+      # Each architecture writes its own SHA256SUMS; publish merges them.
+      - name: Stage
+        run: |
+          mkdir -p out
+          cp dist/candidate/*.deb dist/candidate/*.tar.gz out/
+          cp dist/candidate/SHA256SUMS "out/SHA256SUMS.${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [check, package]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: out
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd out
+          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
+          rm SHA256SUMS.*
+          sha256sum --check SHA256SUMS
+      - name: Create the release if it does not exist, then attach the packages
+        run: |
+          notes="docs/releases/${TAG}.md"
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ -f "$notes" ]; then
+              gh release create "$TAG" --verify-tag $prerelease --title "ClipDeck $TAG" --notes-file "$notes"
+            else
+              gh release create "$TAG" --verify-tag $prerelease --title "ClipDeck $TAG" --generate-notes
+            fi
+          fi
+          gh release upload "$TAG" out/* --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name'

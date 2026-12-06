@@ -5,8 +5,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
-# Verification only. No tag trigger, publishing job or write token.
+# Verification only: no publishing job or write token. release.yml calls it as its gate.
 permissions:
   contents: read
 
