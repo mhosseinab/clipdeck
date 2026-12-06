@@ -129,6 +129,9 @@ jobs:
               target/aarch64-apple-darwin/release/clipdeck target/x86_64-apple-darwin/release/clipdeck
             lipo -info out/clipdeck
           elif [ "$RUNNER_OS" = Windows ]; then
+            # Git Bash's MSYS perl lacks modules OpenSSL's Configure needs;
+            # use the runner's Strawberry Perl (openssl-src reads this).
+            export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
             cargo build --release --locked -p clipdeck-app
             cp target/release/clipdeck.exe out/
           else
