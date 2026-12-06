@@ -3,6 +3,10 @@
 mod app;
 mod controller;
 mod logic;
+mod thumbnails;
+mod tray;
+mod overlay;
+mod settings;
 
 use clipdeck_daemon::profile;
 use std::path::Path;

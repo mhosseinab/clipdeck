@@ -18,6 +18,12 @@ clipdeck-daemon.workspace = true
 clipdeck-theme.workspace = true
 clipdeck-ui.workspace = true
 futures.workspace = true
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+png.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.2"

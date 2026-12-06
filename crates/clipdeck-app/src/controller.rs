@@ -107,6 +107,8 @@ pub struct Controller {
     pub notice: Option<String>,
     /// "Don't ask again this session" for delete confirmation (never saved).
     pub skip_delete_confirm: bool,
+    /// Paste-stack side panel visibility.
+    pub stack_panel: bool,
 }
 
 impl Controller {
@@ -140,6 +142,7 @@ impl Controller {
             draft: None,
             notice: None,
             skip_delete_confirm: false,
+            stack_panel: false,
         };
         controller.refresh();
         controller
@@ -863,6 +866,26 @@ impl Controller {
             MenuRow::Delete => self.request_delete(),
             MenuRow::Sep | MenuRow::MoveToBoard => {}
         }
+    }
+
+    /// Settings → Storage export (plaintext JSON, behavior.md §9).
+    pub fn export_to(&mut self, path: &std::path::Path) {
+        self.notice = Some(match clipdeck_daemon::profile::export_state(&self.app, path) {
+            Ok(()) => format!("Exported to {}", path.display()),
+            Err(error) => format!("Export failed: {error}"),
+        });
+        self.commands.push(Command::Redraw);
+    }
+
+    /// Settings → Storage import.
+    pub fn import_from(&mut self, path: &std::path::Path) {
+        self.notice = Some(match self.app.import_file(path) {
+            Ok(counts) => format!("Imported {}, skipped {}", counts.imported, counts.skipped),
+            Err(error) => format!("Import failed: {error}"),
+        });
+        self.app.save();
+        self.refresh();
+        self.commands.push(Command::Redraw);
     }
 
     pub fn drain_commands(&mut self) -> Vec<Command> {

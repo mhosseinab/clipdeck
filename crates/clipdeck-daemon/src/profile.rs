@@ -33,8 +33,14 @@ pub fn exe_path() -> String {
 }
 
 pub fn export_profile(data: &Path, path: &Path) -> Result<(), String> {
-    let destination = export_destination(data, path).map_err(|error| error.to_string())?;
     let app = AppState::try_open(data)?;
+    export_state(&app, path)
+}
+
+/// Exports an open profile (the running daemon's) to `path` atomically,
+/// refusing destinations inside protected profile data.
+pub fn export_state(app: &AppState, path: &Path) -> Result<(), String> {
+    let destination = export_destination(app.profile_path(), path).map_err(|error| error.to_string())?;
     write_export_atomically(&destination, |output| app.store.export_to_writer(output))
         .map_err(|error| format!("{}: {error}", path.display()))
 }

@@ -317,6 +317,14 @@ impl AppState {
         effects
     }
 
+    /// Imports a JSON export into the open store (Settings → Storage).
+    pub fn import_file(&mut self, path: &Path) -> Result<clipdeck_core::ImportCounts, String> {
+        let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let counts = self.store.import_from_reader(std::io::BufReader::new(file)).map_err(|error| error.to_string())?;
+        self.bump();
+        Ok(counts)
+    }
+
     /* ---------- data access (read side) ---------- */
 
     pub fn run_hooks_for(&self, event: &str, content: &str) {
