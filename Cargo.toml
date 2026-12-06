@@ -5,7 +5,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["apps/linux", "spec"]
+exclude = ["apps/linux", "spec", "vendor"]
 
 [workspace.package]
 version = "3.0.0-alpha.1"
@@ -38,3 +38,8 @@ tray-icon = { version = "0.21", default-features = false }
 [profile.release]
 lto = "thin"
 strip = true
+
+# Linux text-system fix (flag and other emoji sequences in the fallback
+# chain); see vendor/gpui_wgpu/PATCHES.md. Drop once upstream has it.
+[patch."https://github.com/zed-industries/zed"]
+gpui_wgpu = { path = "vendor/gpui_wgpu" }

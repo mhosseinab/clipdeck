@@ -2338,7 +2338,6 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=0cc1ffb6b324165ec173a016c5548520c1eeb7ec#0cc1ffb6b324165ec173a016c5548520c1eeb7ec"
 dependencies = [
  "anyhow",
  "bytemuck",

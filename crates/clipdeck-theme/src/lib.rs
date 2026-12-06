@@ -216,15 +216,17 @@ pub fn colors(cx: &App) -> Colors {
 #[path = "theme_tests.rs"]
 mod tests;
 
-/// UI font. No explicit fallback list: GPUI's Linux text system admits a
-/// fallback family only if it has a Latin 'm', which color emoji fonts lack,
-/// so the system fallback (fontconfig / CoreText / DirectWrite) picks faces
-/// for scripts and emoji the primary family does not cover.
+/// UI font: the desktop sans family, with color emoji families tried
+/// before the system fallback so emoji sequences (flags, ZWJ, keycaps) are
+/// shaped in one face. Needs the vendored gpui_wgpu patch on Linux
+/// (vendor/gpui_wgpu/PATCHES.md); families missing on a platform are skipped.
 pub fn ui_font() -> gpui::Font {
     gpui::Font {
         family: ui_family().clone(),
         features: gpui::FontFeatures::default(),
-        fallbacks: None,
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(
+            ["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twemoji"].map(String::from).to_vec(),
+        )),
         weight: gpui::FontWeight::NORMAL,
         style: gpui::FontStyle::Normal,
     }
