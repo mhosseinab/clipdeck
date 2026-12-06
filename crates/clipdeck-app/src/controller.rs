@@ -985,6 +985,7 @@ mod tests {
         c.show();
         assert_eq!(c.chip, Chip::All);
         assert_eq!(c.total, 5);
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1003,6 +1004,7 @@ mod tests {
         c.request_delete();
         assert!(c.dialog.is_none());
         assert_eq!(c.total, 3);
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1018,6 +1020,7 @@ mod tests {
         });
         assert_eq!(written.as_deref(), Some("#FFAA00"));
         assert!(c.menu.is_none());
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1042,6 +1045,7 @@ mod tests {
         c.dialog_confirm();
         let board = c.app.store.pinboards[0].id.clone();
         assert_eq!(c.app.store.find("t").unwrap().pinboard_id.as_deref(), Some(board.as_str()));
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1059,6 +1063,7 @@ mod tests {
         c.settings_save();
         assert_eq!(c.app.settings().theme, "system");
         assert!(!c.draft_dirty());
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1074,6 +1079,7 @@ mod tests {
         c.apply(AppEvent::ApplySettings { settings: Box::new(settings) });
         assert_eq!(ids(&c), ["l", "t"]);
         assert_eq!(c.counts.stacked, 2);
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1088,6 +1094,7 @@ mod tests {
         assert!(!c.commands.contains(&Command::SaveImage { id: "i".into() }));
         c.dialog_confirm();
         assert!(c.commands.contains(&Command::SaveImage { id: "i".into() }));
+        drop(c); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();
     }
 }
