@@ -49,7 +49,7 @@ fn sqlite_profile_roundtrip_preserves_settings_items_order_and_images() {
     item.pinboard_id = Some(board.id);
     item.stack_order = Some(2);
     item.pinned = true;
-    let png = include_bytes!("../../app/assets/icon_tray.png");
+    let png = include_bytes!("../../../apps/linux/crates/app/assets/icon_tray.png");
     std::fs::write(store.image_dir.join("sample.png"), png).unwrap();
     store.add_item(item.clone());
     store.save();

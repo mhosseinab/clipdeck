@@ -8,8 +8,7 @@ use std::path::PathBuf;
 fn fixtures_dir() -> PathBuf {
     // crates/core -> crates -> linux -> apps -> repo root
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join("..")
+        .join("../..")
         .join("spec")
         .join("fixtures")
 }

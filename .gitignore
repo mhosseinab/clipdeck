@@ -1,13 +1,13 @@
-# Rust
-target/
 
+# Local clipboard exports
+# Rust
 # misc
 *.log
 .DS_Store
-node_modules/
-dist/
-dist-electron/
-release/
-
-# Local clipboard exports
 /clipdeck-export.json
+dist-electron/
+dist/
+node_modules/
+release/
+target
+target/

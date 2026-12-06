@@ -175,7 +175,7 @@ fn storage_policy_fixture_matches_native_pages_and_unicode_summaries() {
     let fixture: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../../spec/fixtures/storage-policy.json"),
+                .join("../../spec/fixtures/storage-policy.json"),
         )
         .unwrap(),
     )
@@ -305,7 +305,7 @@ fn encrypted_store_and_external_images_require_the_matching_key() {
     let profile = Profile::new();
     let key = EncryptionKey::generate().unwrap();
     let mut store = Store::try_open_with_key(&profile.0, Some(key.clone())).unwrap();
-    let png = include_bytes!("../../app/assets/icon_tray.png");
+    let png = include_bytes!("../../../apps/linux/crates/app/assets/icon_tray.png");
     let mut picture = item(1, "encrypted-image.png");
     picture.image_file = Some("encrypted-image.png".into());
     store.add_item_with_image(picture, Some(png.to_vec()));
