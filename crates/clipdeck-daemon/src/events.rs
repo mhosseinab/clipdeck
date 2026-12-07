@@ -53,7 +53,9 @@ pub enum AppEvent {
 
     /* producers -> main */
     /// Clipboard worker captured a change (raw; main applies skip rules).
-    Captured { item: ClipItem, source_app: Option<String>, image: Option<Vec<u8>> },
+    Captured { item: ClipItem, source_app: Option<String>, image: Option<Vec<u8>>, transient: bool },
+    /// A link-preview fetch finished (None: failed, cached as such).
+    Favicon { origin: String, icon: Option<Vec<u8>> },
     /// Clipboard worker finished a write.
     Written { purpose: WritePurpose },
 

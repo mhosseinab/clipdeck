@@ -24,12 +24,14 @@ fn play_blocking(kind: &str) {
         return;
     }
     let p = path.to_string_lossy().into_owned();
-    for (cmd, args) in [
-        ("paplay", vec![p.clone()]),
-        ("pw-play", vec![p.clone()]),
-        ("aplay", vec!["-q".into(), p.clone()]),
-    ] {
-        if Command::new(cmd)
+    for (cmd, args) in players(&p) {
+        let mut command = Command::new(cmd);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
+        }
+        if command
             .args(&args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -38,6 +40,19 @@ fn play_blocking(kind: &str) {
         {
             return;
         }
+    }
+}
+
+/// Players tried in order; the first that runs wins.
+fn players(path: &str) -> Vec<(&'static str, Vec<String>)> {
+    if cfg!(target_os = "macos") {
+        vec![("afplay", vec![path.to_owned()])]
+    } else if cfg!(target_os = "windows") {
+        // Single-quoted PowerShell literal: double any quote in the path.
+        let script = format!("(New-Object Media.SoundPlayer '{}').PlaySync()", path.replace('\'', "''"));
+        vec![("powershell", vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script])]
+    } else {
+        vec![("paplay", vec![path.to_owned()]), ("pw-play", vec![path.to_owned()]), ("aplay", vec!["-q".into(), path.to_owned()])]
     }
 }
 
@@ -94,4 +109,16 @@ fn noise(secs: f32) -> Vec<u8> {
     out.extend_from_slice(&pcm);
     let _ = Write::flush(&mut out);
     out
+}
+
+#[cfg(test)]
+mod player_tests {
+    #[test]
+    fn every_platform_has_a_player_and_windows_quotes_the_path() {
+        let players = super::players("/tmp/it's.wav");
+        assert!(!players.is_empty());
+        if cfg!(target_os = "windows") {
+            assert!(players[0].1.last().unwrap().contains("'/tmp/it''s.wav'"));
+        }
+    }
 }

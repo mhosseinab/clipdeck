@@ -4,7 +4,9 @@
 //! its main thread through one dispatcher. Nothing here depends on GPUI.
 
 pub mod autostart;
+pub mod desktop;
 pub mod events;
+pub mod favicon;
 pub mod hotkey;
 pub mod page_loader;
 pub mod platform;

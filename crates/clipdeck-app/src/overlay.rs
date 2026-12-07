@@ -37,6 +37,8 @@ pub struct OverlayView {
     /// Frame-dump QA only: `CLIPDECK_DUMP_TEXT=search|card|compose` stages a text
     /// selection with its menu (honored only with CLIPDECK_DUMP_UI).
     text_stage: Option<String>,
+    /// Decoded site icons by origin, built once from the controller's cache.
+    icons: std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -84,7 +86,7 @@ impl OverlayView {
             },
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
-        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), text: TextSurface::default(), shown_selection: None, text_stage: dump_text_stage(), _subscriptions: subscriptions }
+        Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), text: TextSurface::default(), shown_selection: None, text_stage: dump_text_stage(), icons: Default::default(), _subscriptions: subscriptions }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -511,6 +513,7 @@ impl OverlayView {
             .map(|rgb| gpui::Rgba { r: rgb.r as f32 / 255., g: rgb.g as f32 / 255., b: rgb.b as f32 / 255., a: rgb.a.unwrap_or(1.) as f32 });
         let menu_index = index;
         let shade = gpui::black();
+        let icon = self.site_icon(item, cx);
         div()
             .id(SharedString::from(format!("card-{}", item.id)))
             .flex_none()
@@ -548,7 +551,10 @@ impl OverlayView {
                             .rounded_full()
                             .bg(shade.opacity(0.35))
                             .text_color(gpui::white().opacity(0.92))
-                            .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                            .child(match icon {
+                                Some(icon) => img(icon).flex_none().size(px(14.)).rounded(px(3.)).into_any_element(),
+                                None => div().flex_none().size(px(8.)).rounded_full().bg(accent).into_any_element(),
+                            })
                             .child(source.overflow_hidden().whitespace_nowrap()),
                     )
                     .child(
@@ -589,6 +595,25 @@ impl OverlayView {
                 with_ctl(cx, |c| c.open_menu(menu_index, (f32::from(p.x), f32::from(p.y))));
                 cx.stop_propagation();
             })
+    }
+
+    /// The fetched favicon of a link card's origin, when link previews found one.
+    fn site_icon(&mut self, item: &ClipItem, cx: &App) -> Option<std::sync::Arc<gpui::Image>> {
+        if item.item_type != ItemType::Link || !self.ctl(cx).app.settings().generate_link_previews {
+            return None;
+        }
+        let origin = clipdeck_daemon::favicon::origin(&item.content)?;
+        if let Some(icon) = self.icons.get(&origin) {
+            return Some(icon.clone());
+        }
+        let bytes = self.ctl(cx).favicons.get(&origin)?;
+        let format = if bytes.starts_with(b"\x89PNG") { gpui::ImageFormat::Png } else { gpui::ImageFormat::Ico };
+        let icon = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes.to_vec()));
+        if self.icons.len() >= clipdeck_daemon::favicon::MAX_ENTRIES {
+            self.icons.clear();
+        }
+        self.icons.insert(origin, icon.clone());
+        Some(icon)
     }
 
     fn card_body(&mut self, item: &ClipItem, c: &Colors, cx: &mut Context<Self>) -> AnyElement {

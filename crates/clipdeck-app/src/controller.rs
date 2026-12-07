@@ -54,6 +54,8 @@ pub enum Command {
     OpenUrl(String),
     /// Ask for a destination path, then write the clip's original PNG.
     SaveImage { id: String },
+    /// Re-apply `showInScreenShare` to the open windows.
+    WindowPrivacy,
     Redraw,
 }
 
@@ -111,6 +113,8 @@ pub struct Controller {
     pub stack_panel: bool,
     /// Frame-dump staging waiting for the first page.
     pub pending_stage: Option<String>,
+    /// Link-card site icons by origin (`generateLinkPreviews`).
+    pub favicons: clipdeck_daemon::favicon::FaviconCache,
 }
 
 impl Controller {
@@ -146,6 +150,7 @@ impl Controller {
             skip_delete_confirm: false,
             stack_panel: false,
             pending_stage: None,
+            favicons: Default::default(),
         };
         controller.refresh();
         controller
@@ -172,8 +177,8 @@ impl Controller {
         }
         let effects = match event {
             AppEvent::PageLoaded { .. } => unreachable!(),
-            AppEvent::Captured { item, source_app, image } => {
-                let mut effects = self.app.record_captured_image(item, source_app, image);
+            AppEvent::Captured { item, source_app, image, transient } => {
+                let mut effects = self.app.record_captured_image(item, source_app, image, transient);
                 effects.capture_completed = true;
                 effects
             }
@@ -192,6 +197,11 @@ impl Controller {
                     }
                 }
                 effects
+            }
+            AppEvent::Favicon { origin, icon } => {
+                self.favicons.finish(origin, icon);
+                self.commands.push(Command::Redraw);
+                return;
             }
             AppEvent::Written { purpose } => {
                 let mut effects = Effects::none();
@@ -304,6 +314,7 @@ impl Controller {
             AppEvent::ApplySettings { settings } => {
                 let effects = self.app.apply_settings(*settings);
                 self.draft = Some(self.app.settings().clone());
+                self.commands.push(Command::WindowPrivacy);
                 effects
             }
         };
@@ -414,6 +425,8 @@ impl Controller {
 
     pub fn show(&mut self) {
         if !self.visible {
+            // Taken before the overlay has focus: the app the user pastes into.
+            self.app.set_paste_target(clipdeck_daemon::desktop::frontmost_app());
             // §13.2: the active chip resets when the overlay is shown.
             self.chip = Chip::All;
             self.menu = None;
@@ -626,6 +639,24 @@ impl Controller {
         }
     }
 
+    /// Starts site-icon fetches for the link cards on the current page.
+    /// Nothing is fetched while link previews are off.
+    fn request_favicons(&mut self) {
+        if !self.app.settings().generate_link_previews {
+            return;
+        }
+        let Some(events) = self.ports.events.clone() else { return };
+        let origins: Vec<String> = self.items.iter()
+            .filter(|item| item.item_type == clipdeck_core::ItemType::Link)
+            .filter_map(|item| clipdeck_daemon::favicon::origin(&item.content))
+            .collect();
+        for origin in origins {
+            if self.favicons.begin(&origin) {
+                clipdeck_daemon::favicon::spawn_fetch(origin, events.clone());
+            }
+        }
+    }
+
     fn finish_page(&mut self, token: u64, page: Result<ItemPage, String>) {
         if self.page_inflight == Some(token) {
             self.page_inflight = None;
@@ -636,6 +667,7 @@ impl Controller {
                     self.page_offset = page.offset;
                     self.total = page.total;
                     self.items = page.items;
+                    self.request_favicons();
                     if self.total == 0 {
                         self.selected = 0;
                         self.anchor = 0;

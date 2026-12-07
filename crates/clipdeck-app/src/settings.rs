@@ -499,10 +499,17 @@ impl SettingsView {
                 ))
                 .children(error.map(|e| div().py(px(6.)).text_size(px(12.)).text_color(c.danger).child(e)))
                 .child(div().text_size(px(11.)).text_color(c.text_tertiary).py(px(4.)).child("Changing encryption converts your data and restarts ClipDeck right away."))
-                .child(row("Ignore transient clips", "Skip clips apps mark as temporary.", draft_toggle("transient", d.ignore_transient, true, |s, v| s.ignore_transient = v, cx), c))
+                // Platform capabilities: Linux exposes no transient markers and
+                // no screen-capture exclusion, so those controls are omitted.
+                .when(!cfg!(target_os = "linux"), |col| {
+                    col.child(row("Ignore transient clips", "Skip clips apps mark as temporary, such as one-time codes.", draft_toggle("transient", d.ignore_transient, true, |s, v| s.ignore_transient = v, cx), c))
+                })
                 .child(row("Ignore confidential clips", "Skip clips apps mark as passwords.", draft_toggle("confidential", d.ignore_confidential, true, |s, v| s.ignore_confidential = v, cx), c))
-                .child(row("Show in screen sharing", screen_share_detail(), draft_toggle("share", d.show_in_screen_share, !cfg!(target_os = "linux"), |s, v| s.show_in_screen_share = v, cx), c))
+                .when(!cfg!(target_os = "linux"), |col| {
+                    col.child(row("Show in screen sharing", "When off, ClipDeck's windows are hidden from screen capture and sharing.", draft_toggle("share", d.show_in_screen_share, true, |s, v| s.show_in_screen_share = v, cx), c))
+                })
                 .child(div().pt(px(16.)).pb(px(8.)).text_size(px(12.)).text_color(c.text_tertiary).child("IGNORED APPS"))
+                .children(source_app_note().map(|note| div().pb(px(8.)).text_size(px(11.)).text_color(c.text_tertiary).child(note)))
                 .child(list(&d.excluded_apps, "excluded", |s, i| { s.excluded_apps.remove(i); }, c))
                 .child(div().pt(px(8.)).flex().child(input))
                 .into_any_element()
@@ -557,8 +564,9 @@ impl SettingsView {
                             SettingsView::edit_draft(cx, |d| d.stack_direction = value)
                         })
                     }), c))
-                    .child(row("Generate link previews", "Fetch page titles for copied links.", draft_toggle("previews", d.generate_link_previews, true, |s, v| s.generate_link_previews = v, cx), c))
+                    .child(row("Show site icons", "Link cards fetch the site's icon (favicon). Off: no network requests.", draft_toggle("previews", d.generate_link_previews, true, |s, v| s.generate_link_previews = v, cx), c))
                     .child(div().pt(px(16.)).pb(px(8.)).text_size(px(12.)).text_color(c.text_tertiary).child("PLAIN TEXT APPS"))
+                    .child(div().pb(px(8.)).text_size(px(11.)).text_color(c.text_tertiary).child("Copies are plain text when the app you were in before opening ClipDeck matches one of these."))
                     .child(list(&d.plain_text_apps, "plain", |s, i| { s.plain_text_apps.remove(i); }, c))
                     .child(div().pt(px(8.)).flex().child(input))
                     .child(div().pt(px(12.)).text_size(px(11.)).text_color(c.text_tertiary).child("ClipDeck copies to the clipboard; paste with your usual shortcut."))
@@ -646,8 +654,11 @@ fn login_detail() -> &'static str {
     }
 }
 
-fn screen_share_detail() -> &'static str {
-    if cfg!(target_os = "linux") { "Not available on Linux: the window is always visible to screen capture." } else { "When off, the overlay is hidden from screen capture." }
+/// Linux can only name X11 apps (XWayland included); clips copied from
+/// native Wayland apps have no source app, so app rules cannot match them.
+fn source_app_note() -> Option<&'static str> {
+    (cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
+        .then_some("App rules match X11 apps only. Clips copied from native Wayland apps have no source app and are always recorded.")
 }
 
 fn hook_detail() -> &'static str {
