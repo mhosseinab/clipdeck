@@ -159,8 +159,20 @@ fn keep_above(window: &gpui::Window) {
 
 fn close_overlay(cx: &mut App) {
     if let Some(handle) = cx.global_mut::<Shell>().overlay.take() {
-        handle.update(cx, |_, window, _| window.remove_window()).ok();
+        remove_window_later(handle.into(), cx);
     }
+}
+
+/// Removes a window once the current event is done. GPUI takes a window out
+/// of the app while it handles its own events, so removing it from inside one
+/// (the close button, Esc, the sidebar's Settings) fails with "window not
+/// found" and the window stays on screen while the controller is hidden.
+fn remove_window_later(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
+            eprintln!("cannot close window: {error}");
+        }
+    });
 }
 
 /// Called by the overlay when its window goes away without a Hide event
@@ -211,7 +223,7 @@ fn open_settings(cx: &mut App) {
 /// Settings Back: close the settings window, keep the draft, show the overlay.
 pub fn close_settings(cx: &mut App) {
     if let Some(handle) = cx.global_mut::<Shell>().settings.take() {
-        handle.update(cx, |_, window, _| window.remove_window()).ok();
+        remove_window_later(handle.into(), cx);
     }
     with_ctl(cx, |ctl| ctl.settings_back());
 }
@@ -344,6 +356,29 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{div, prelude::*, Context, TestAppContext, Window};
+
+    struct Empty;
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// The close button and Esc run inside the overlay's own event: a direct
+    /// remove fails there ("window not found"); the deferred one closes it.
+    #[gpui::test]
+    fn closing_from_inside_the_window_removes_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let handle: gpui::AnyWindowHandle = window.into();
+        window.update(cx, |_, _, cx| {
+            assert!(handle.update(cx, |_, w, _| w.remove_window()).is_err(), "busy window cannot be updated");
+            super::remove_window_later(handle, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "the deferred removal closed the window");
+    }
+
     #[test]
     fn stale_window_release_never_touches_the_newer_window() {
         // Old overlay (1) released after a new one (2) opened: ignored.

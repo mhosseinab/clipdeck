@@ -433,3 +433,22 @@ fn profile_under_symlinked_parent_directory_opens() {
     store.add_item(item(1, "linked parent"));
     assert_eq!(store.find("clip-1").unwrap().content, "linked parent");
 }
+
+/// The page reader is a second connection: after the writer commits new
+/// clips, the next page must include them (no stale snapshot).
+#[test]
+fn reader_pages_see_clips_written_after_earlier_pages() {
+    use clipdeck_core::{ClipFilter, StoreReader};
+    let profile = Profile::new();
+    let mut store = Store::open(&profile.0.join("store"));
+    store.add_item(item(1, "before"));
+    let reader = StoreReader::open(store.path()).unwrap();
+    assert_eq!(reader.page("", &ClipFilter::All, 0, 64).unwrap().total, 1);
+    for n in 2..=40 {
+        store.add_item(item(n, &format!("after {n}")));
+    }
+    let page = reader.page("", &ClipFilter::All, 0, 64).unwrap();
+    assert_eq!(page.total, 40);
+    assert!(page.items.iter().any(|i| i.content == "after 40"));
+    assert_eq!(reader.page("after 40", &ClipFilter::All, 0, 64).unwrap().total, 1);
+}
