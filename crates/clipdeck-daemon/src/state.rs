@@ -38,6 +38,9 @@ pub struct AppState {
     pub generation: u64,
     pub privacy: crate::security::PrivacyConfig,
     profile: PathBuf,
+    /// The app that had focus when the overlay opened: where the user will
+    /// paste (§7 `plainTextApps`). None when the platform cannot tell.
+    paste_target: Option<String>,
 }
 
 impl AppState {
@@ -53,7 +56,7 @@ impl AppState {
     fn open_profile(user_data: &Path, apply_pending: bool) -> Result<AppState, String> {
         let (store, privacy) = crate::security::open_store(user_data, apply_pending)?;
         let sync = SyncStore::new(if privacy.encrypted { "" } else { &store.settings.sync_directory });
-        Ok(AppState { store, sync, generation: 0, privacy, profile:user_data.to_owned() })
+        Ok(AppState { store, sync, generation: 0, privacy, profile: user_data.to_owned(), paste_target: None })
     }
 
     pub fn profile_path(&self) -> &Path { &self.profile }
@@ -71,14 +74,18 @@ impl AppState {
     /// Apply skip rules + dedupe + record. Returns the effect bundle.
     #[cfg(test)]
     pub fn record_captured(&mut self, item: ClipItem, source_app: Option<String>) -> Effects {
-        self.record_captured_image(item, source_app, None)
+        self.record_captured_image(item, source_app, None, false)
     }
 
-    pub fn record_captured_image(&mut self, item: ClipItem, source_app: Option<String>, image: Option<Vec<u8>>) -> Effects {
+    /// `transient`: the clipboard advertised a transient marker (§2.2 rule 2).
+    pub fn record_captured_image(&mut self, item: ClipItem, source_app: Option<String>, image: Option<Vec<u8>>, transient: bool) -> Effects {
         if !self.privacy.configured || !self.store.settings.watch_enabled {
             return Effects::none();
         }
         let s = self.store.settings.clone();
+        if transient && s.ignore_transient {
+            return Effects::none();
+        }
         if let Some(app) = source_app.as_ref().map(|a| a.to_lowercase()) {
             let blocked = s
                 .excluded_apps
@@ -99,6 +106,9 @@ impl AppState {
         self.sync.append(&saved);
         self.bump();
         let mut fx = Effects::none();
+        if self.store.settings.hooks.iter().any(|hook| hook.event == "copy") {
+            fx.hooks.push(("copy", saved.content.clone())); // §2.6
+        }
         if self.store.settings.sound_copy {
             fx.sound = Some("copy");
         }
@@ -122,9 +132,27 @@ impl AppState {
 
     /// Linux overlay activation copies and closes; it never injects input.
     pub fn activate(&mut self, id: &str, plain: bool) -> Effects {
+        let plain = self.paste_is_plain(plain);
         let mut effects = self.copy_item(id, WritePurpose::Copy, plain);
         effects.hidden = !effects.writes.is_empty();
         effects
+    }
+
+    /// Records where the next paste goes (the app focused before the overlay).
+    pub fn set_paste_target(&mut self, app: Option<String>) {
+        self.paste_target = app;
+    }
+
+    /// §7 step 1: explicit plain, else `pasteAsPlainText`, else a paste
+    /// target matching any `plainTextApps` entry (case-insensitive substring).
+    pub fn paste_is_plain(&self, explicit: bool) -> bool {
+        let s = &self.store.settings;
+        explicit
+            || s.paste_as_plain_text
+            || self.paste_target.as_ref().is_some_and(|target| {
+                let target = target.to_lowercase();
+                s.plain_text_apps.iter().any(|app| !app.trim().is_empty() && target.contains(&app.trim().to_lowercase()))
+            })
     }
 
     pub fn copy(&mut self, id: &str, purpose: WritePurpose) -> Effects {
@@ -161,7 +189,7 @@ impl AppState {
             fx.hooks.push(("paste", item.content.clone()));
         }
         let id = item.id.clone();
-        let payload = self.payload_for(item, self.store.settings.paste_as_plain_text);
+        let payload = self.payload_for(item, self.paste_is_plain(false));
         self.store.remove(&id);
         self.bump();
         fx.writes.push((payload, WritePurpose::StackPaste));
@@ -290,7 +318,7 @@ impl AppState {
     /// Commits a Settings draft (behavior.md §13.3 Save). Returns the effects
     /// of fields whose change needs a worker: watching, shortcut, autostart.
     pub fn apply_settings(&mut self, mut next: Settings) -> Effects {
-        next.max_items = next.max_items.clamp(1, 100_000);
+        next.max_items = next.max_items.clamp(1, 1_000_000); // settings-defaults.json valueConstraints
         if !matches!(next.stack_direction.as_str(), "fifo" | "lifo") {
             next.stack_direction = self.store.settings.stack_direction.clone();
         }
@@ -363,6 +391,70 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn configured(name: &str) -> (AppState, PathBuf) {
+        let root = std::env::temp_dir().join(format!("clipdeck-{name}-{}", clipdeck_core::store::uuid_v4ish()));
+        let mut app = AppState::open(&root);
+        app.privacy.configured = true;
+        app.store.settings.watch_enabled = true;
+        (app, root)
+    }
+
+    fn text(id: &str, content: &str) -> ClipItem {
+        ClipItem::from_import(&serde_json::json!({"id": id, "type": "text", "content": content})).unwrap()
+    }
+
+    #[test]
+    fn copy_hooks_fire_on_capture() {
+        let (mut app, root) = configured("hook-capture");
+        app.store.settings.hooks = vec![clipdeck_core::Hook { event: "copy".into(), command: "true".into() }];
+        let effects = app.record_captured_image(text("h", "captured text"), None, None, false);
+        assert_eq!(effects.hooks, vec![("copy", "captured text".to_string())]);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transient_clips_are_skipped_only_when_the_setting_is_on() {
+        let (mut app, root) = configured("transient");
+        app.record_captured_image(text("a", "one-time code"), None, None, true);
+        assert!(app.store.is_empty(), "transient clip recorded with ignoreTransient on");
+        app.store.settings.ignore_transient = false;
+        app.record_captured_image(text("b", "one-time code"), None, None, true);
+        assert!(!app.store.is_empty());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_limit_accepts_the_contract_maximum() {
+        let (mut app, root) = configured("max");
+        let mut draft = app.settings().clone();
+        draft.max_items = 1_000_000;
+        app.apply_settings(draft.clone());
+        assert_eq!(app.settings().max_items, 1_000_000);
+        draft.max_items = 2_000_000;
+        app.apply_settings(draft);
+        assert_eq!(app.settings().max_items, 1_000_000);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plain_text_apps_strip_formatting_for_a_matching_paste_target() {
+        let (mut app, root) = configured("plain-app");
+        app.store.add_item(ClipItem::from_import(&serde_json::json!({"id": "h", "type": "html", "content": "<b>x</b>"})).unwrap());
+        app.store.settings.plain_text_apps = vec!["terminal".into()];
+        app.set_paste_target(Some("GNOME Terminal".into()));
+        assert!(app.paste_is_plain(false), "target matches a plain-text app");
+        app.set_paste_target(Some("Firefox".into()));
+        assert!(!app.paste_is_plain(false));
+        assert!(app.paste_is_plain(true), "explicit plain wins");
+        app.store.settings.paste_as_plain_text = true;
+        assert!(app.paste_is_plain(false));
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn named_boards_reject_blank_names() {
         let root = std::env::temp_dir().join(format!("clipdeck-board-{}", clipdeck_core::store::uuid_v4ish()));
@@ -382,7 +474,7 @@ mod tests {
         app.store.settings.watch_enabled = true;
         assert!(!app.privacy.configured);
         let item = ClipItem::from_import(&serde_json::json!({"id":"before-choice","type":"text","content":"not consented"})).unwrap();
-        app.record_captured_image(item, None, None);
+        app.record_captured_image(item, None, None, false);
         assert!(app.store.is_empty(), "first-run choice must precede collection");
         drop(app); // Windows cannot delete a profile whose database is open.
         std::fs::remove_dir_all(root).unwrap();

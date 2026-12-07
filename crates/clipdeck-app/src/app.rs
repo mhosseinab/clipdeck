@@ -75,6 +75,15 @@ pub fn process_commands(cx: &mut App) {
                     }
                 }
                 Command::SaveImage { id } => save_image(id, cx),
+                Command::WindowPrivacy => {
+                    let windows: Vec<gpui::AnyWindowHandle> = {
+                        let shell = cx.global::<Shell>();
+                        shell.overlay.map(Into::into).into_iter().chain(shell.settings.map(Into::into)).collect()
+                    };
+                    for handle in windows {
+                        handle.update(cx, |_, window, cx| apply_screen_share(window, cx)).ok();
+                    }
+                }
                 Command::Redraw => {}
             }
         }
@@ -133,6 +142,7 @@ fn show_overlay(cx: &mut App) {
             handle.update(cx, |view, window, cx| {
                 view.focus(window, cx);
                 keep_above(window);
+                apply_screen_share(window, cx);
             }).ok();
             cx.global_mut::<Shell>().overlay = Some(handle);
         }
@@ -155,6 +165,27 @@ fn keep_above(window: &gpui::Window) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = window;
+}
+
+/// `showInScreenShare = false` asks macOS/Windows to keep ClipDeck's windows
+/// out of screen capture and sharing. Linux has no such request (§13).
+fn apply_screen_share(window: &gpui::Window, cx: &App) {
+    let excluded = !model(cx).read(cx).ctl.app.settings().show_in_screen_share;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            #[cfg(target_os = "macos")]
+            Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr(),
+            #[cfg(target_os = "windows")]
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
+            _ => return,
+        };
+        // SAFETY: a live handle of this window, on the main thread that owns it.
+        unsafe { clipdeck_daemon::desktop::set_capture_excluded(handle, excluded) };
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (window, excluded);
 }
 
 fn close_overlay(cx: &mut App) {
@@ -213,7 +244,10 @@ fn open_settings(cx: &mut App) {
     };
     match cx.open_window(options, |window, cx| cx.new(|cx| SettingsView::new(model, window, cx))) {
         Ok(handle) => {
-            handle.update(cx, |view, window, cx| view.focus(window, cx)).ok();
+            handle.update(cx, |view, window, cx| {
+                view.focus(window, cx);
+                apply_screen_share(window, cx);
+            }).ok();
             cx.global_mut::<Shell>().settings = Some(handle);
         }
         Err(error) => eprintln!("cannot open settings: {error}"),

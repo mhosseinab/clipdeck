@@ -102,8 +102,11 @@ truth). Unknown settings keys read from disk MUST be preserved on write
 
 ### 2.5 sourceApp
 
-- Linux X11: window-manager title of the active window. Wayland: `null`.
-- macOS: localized name of `NSWorkspace.frontmostApplication`.
+- Linux X11 (XWayland included): `WM_CLASS` class of `_NET_ACTIVE_WINDOW`
+  (window titles are not used: they carry page and document names).
+  Native Wayland windows: `null`.
+- macOS: bundle identifier of `NSWorkspace.frontmostApplication`, else its
+  localized name.
 - Windows: file stem of the foreground window's process executable.
 - `null` whenever the platform cannot tell.
 - Capture is asynchronous by nature; `sourceApp` MAY be attributed up to
@@ -311,7 +314,9 @@ are in `fixtures/encryption-policy.json`.
 `pasteItem(id, plainText?)`:
 1. Resolve `plain` = `plainText` if given (explicit), else
    `settings.pasteAsPlainText`, else true when the paste target app matches
-   any `settings.plainTextApps` entry (case-insensitive substring).
+   any `settings.plainTextApps` entry (case-insensitive substring). The paste
+   target is the app focused when the overlay was shown (identified as in
+   §2.5); none when the platform cannot tell.
 2. Write to the system clipboard: `image` → PNG payload; `html` → rich text
    when `!plain` and the content contains markup; everything else, or any
    case with `plain == true`, → plain text.
@@ -405,7 +410,7 @@ Default: **enabled**.
 | `ignoreTransient` | §2.2 rule 2 |
 | `ignoreConfidential` | §2.2 rule 4 |
 | `excludedApps` | §2.2 rule 3 |
-| `generateLinkPreviews` | When true, `link` cards MAY fetch `<origin>/favicon.ico` (timeout 4000 ms, ≤ 512 KiB, cache per origin). When false, no network request is made. |
+| `generateLinkPreviews` | When true, `link` cards MAY fetch `<origin>/favicon.ico` (timeout 4000 ms, ≤ 512 KiB, cache per origin, failures included). Only ICO or PNG bodies are used; the icon replaces the type dot in the card's source chip. When false, no network request is made. |
 | `showInScreenShare` | When false, screen-capture exclusion is requested. Unsupported on the current Linux backend; do not rely on it to hide clipboard content. |
 | `soundCopy` / `soundPaste` | Play short synthesized feedback on capture / paste. Sounds are original synthesized tones, bundled nowhere — generated at runtime. |
 

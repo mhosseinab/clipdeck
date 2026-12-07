@@ -203,25 +203,9 @@ impl Worker {
     }
 
     fn send_captured(&mut self, item: ClipItem, image: Option<Vec<u8>>) {
-        let source_app = active_window_title();
-        self.capture_pending = self.events.send_event(AppEvent::Captured { item, source_app, image }).is_ok();
-    }
-}
-
-/// Active window title (X11) for sourceApp attribution; None when unknown.
-fn active_window_title() -> Option<String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return None;
-    }
-    let out = std::process::Command::new("xdotool")
-        .args(["getactivewindow", "getwindowname"])
-        .output()
-        .ok()?;
-    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t)
+        let source_app = crate::desktop::frontmost_app();
+        let transient = crate::desktop::clipboard_is_transient();
+        self.capture_pending = self.events.send_event(AppEvent::Captured { item, source_app, image, transient }).is_ok();
     }
 }
 
