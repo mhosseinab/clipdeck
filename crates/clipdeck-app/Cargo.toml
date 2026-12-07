@@ -24,6 +24,7 @@ png.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.2"
