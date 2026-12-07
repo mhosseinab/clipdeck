@@ -122,7 +122,7 @@ fn show_overlay(cx: &mut App) {
         focus: true,
         show: true,
         app_id: Some(clipdeck_daemon::APP_ID.into()),
-        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        window_background: gpui::WindowBackgroundAppearance::Blurred,
         // A floating panel: no window-manager title bar; the overlay draws
         // its own close button.
         window_decorations: Some(gpui::WindowDecorations::Client),
