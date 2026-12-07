@@ -925,6 +925,7 @@ dependencies = [
  "image",
  "ksni",
  "png 0.17.16",
+ "raw-window-handle",
  "serde_json",
  "smallvec",
  "tray-icon",

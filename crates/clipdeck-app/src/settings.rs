@@ -85,42 +85,59 @@ pub struct SettingsView {
     _subscriptions: Vec<gpui::Subscription>,
 }
 
-/// Converts a recorded keystroke into the settings accelerator form
-/// (`CommandOrControl+Shift+V`); plain keys without a modifier are refused.
+/// Converts a recorded keystroke into the canonical accelerator (§10) through
+/// the contract's own recorder: the GPUI key name becomes the physical code
+/// vocabulary `clipdeck_core::record_accel` defines.
 pub fn accelerator(keystroke: &gpui::Keystroke) -> Option<String> {
     let m = &keystroke.modifiers;
-    let primary = if cfg!(target_os = "macos") { m.platform } else { m.control };
-    if !(primary || m.alt || (m.platform && !cfg!(target_os = "macos"))) {
-        return None;
-    }
-    let key = match keystroke.key.as_str() {
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.to_ascii_uppercase(),
+    let key = keystroke.key.as_str();
+    let code = match key {
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => format!("Key{}", k.to_ascii_uppercase()),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => format!("Digit{k}"),
+        k if k.len() > 1 && k.starts_with('f') && k[1..].parse::<u8>().is_ok() => k.to_ascii_uppercase(),
+        "up" => "ArrowUp".into(),
+        "down" => "ArrowDown".into(),
+        "left" => "ArrowLeft".into(),
+        "right" => "ArrowRight".into(),
         "space" => "Space".into(),
-        k if k.starts_with('f') && k[1..].parse::<u8>().is_ok() => k.to_ascii_uppercase(),
+        "enter" => "Enter".into(),
+        "escape" => "Escape".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "," => "Comma".into(),
+        "." => "Period".into(),
+        "/" => "Slash".into(),
+        "\\" => "Backslash".into(),
+        "-" => "Minus".into(),
+        "=" => "Equal".into(),
+        ";" => "Semicolon".into(),
+        "'" => "Quote".into(),
+        "`" => "Backquote".into(),
+        "[" => "BracketLeft".into(),
+        "]" => "BracketRight".into(),
         _ => return None,
     };
-    let mut parts = vec![];
-    if primary {
-        parts.push("CommandOrControl".to_string());
-    }
-    if m.alt {
-        parts.push("Alt".into());
-    }
-    if m.shift {
-        parts.push("Shift".into());
-    }
-    if m.platform && !cfg!(target_os = "macos") {
-        parts.push("Super".into());
-    }
-    parts.push(key);
-    Some(parts.join("+"))
+    clipdeck_core::record_accel(&clipdeck_core::KeyPress { ctrl: m.control, meta: m.platform, alt: m.alt, shift: m.shift, code })
 }
 
 impl SettingsView {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.observe(&model, |_, _, cx| cx.notify()),
-            cx.on_release(|_, cx| cx.defer(crate::app::settings_closed)),
+            {
+                let id = window.window_handle().window_id();
+                cx.on_release(move |view: &mut Self, cx| {
+                    // Closing mid-recording must restore the global shortcut.
+                    let restore = view.recording;
+                    cx.defer(move |cx| {
+                        if restore {
+                            with_ctl(cx, |ctl| ctl.suspend_shortcut(false));
+                        }
+                        crate::app::settings_closed(id, cx)
+                    })
+                })
+            },
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
         let section = std::env::var_os("CLIPDECK_DUMP_UI")
@@ -151,6 +168,13 @@ impl SettingsView {
         });
     }
 
+    fn set_recording(&mut self, recording: bool, cx: &mut App) {
+        if self.recording != recording {
+            self.recording = recording;
+            with_ctl(cx, |ctl| ctl.suspend_shortcut(recording));
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let key = crate::logic::fixture_key_name(&keystroke.key);
@@ -158,9 +182,9 @@ impl SettingsView {
         if self.recording {
             cx.stop_propagation();
             if crate::logic::route_key(crate::logic::KeyContext::Recording, &key, mods) == Some(crate::logic::KeyAction::RecordCancel) {
-                self.recording = false;
+                self.set_recording(false, cx);
             } else if let Some(accel) = accelerator(keystroke) {
-                self.recording = false;
+                self.set_recording(false, cx);
                 Self::edit_draft(cx, |d| d.shortcut = accel);
             }
             cx.notify();
@@ -335,7 +359,7 @@ impl Render for SettingsView {
                         this.section = section;
                         this.text.focused = None;
                         this.text.menu = None;
-                        this.recording = false;
+                        this.set_recording(false, cx);
                         cx.notify();
                     }))
             }));
@@ -423,7 +447,7 @@ impl SettingsView {
                         .gap(px(8.))
                         .child(div().px(px(10.)).h(px(28.)).flex().items_center().rounded(px(6.)).bg(c.raised).text_size(px(12.)).child(if recording { "Press keys…".to_string() } else { shortcut }))
                         .child(button("record", if recording { "Cancel" } else { "Record" }, ButtonKind::Secondary, cx).on_click(cx.listener(|this, _, window, cx| {
-                            this.recording = !this.recording;
+                            this.set_recording(!this.recording, cx);
                             this.focus(window, cx);
                             cx.notify();
                         }))),
@@ -640,10 +664,35 @@ mod tests {
     use gpui::{Keystroke, Modifiers};
 
     #[test]
-    fn accelerators_require_a_modifier() {
+    fn accelerators_follow_the_contract_order() {
         let mut k = Keystroke { key: "v".into(), ..Default::default() };
-        assert_eq!(accelerator(&k), None);
         k.modifiers = Modifiers { shift: true, platform: cfg!(target_os = "macos"), control: !cfg!(target_os = "macos"), ..Default::default() };
         assert_eq!(accelerator(&k).as_deref(), Some("CommandOrControl+Shift+V"));
+    }
+
+    #[test]
+    fn every_key_the_hotkey_thread_accepts_can_be_recorded() {
+        let primary = Modifiers { platform: cfg!(target_os = "macos"), control: !cfg!(target_os = "macos"), ..Default::default() };
+        let with_alt = Modifiers { alt: true, ..primary };
+        for (key, mods, expected) in [
+            ("up", with_alt, "CommandOrControl+Alt+Up"),
+            ("`", primary, "CommandOrControl+Backquote"),
+            ("enter", with_alt, "CommandOrControl+Alt+Enter"),
+            ("V", primary, "CommandOrControl+V"),
+            ("f9", primary, "CommandOrControl+F9"),
+        ] {
+            let k = Keystroke { key: key.into(), modifiers: mods, ..Default::default() };
+            let accel = accelerator(&k);
+            assert_eq!(accel.as_deref(), Some(expected), "{key}");
+            assert!(clipdeck_daemon::hotkey::parse_hotkey(expected).is_some(), "{expected} must register");
+        }
+        // §10: bare function keys record; Cmd/Super normalize to CommandOrControl.
+        let f24 = Keystroke { key: "f24".into(), ..Default::default() };
+        assert_eq!(accelerator(&f24).as_deref(), Some("F24"));
+        assert!(clipdeck_daemon::hotkey::parse_hotkey("F24").is_some(), "F24 must register");
+        let meta = Keystroke { key: "v".into(), modifiers: Modifiers { platform: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(accelerator(&meta).as_deref(), Some("CommandOrControl+V"));
+        let escape = Keystroke { key: "escape".into(), modifiers: primary, ..Default::default() };
+        assert_eq!(accelerator(&escape), None);
     }
 }

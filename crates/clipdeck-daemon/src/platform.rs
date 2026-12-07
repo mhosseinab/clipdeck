@@ -52,6 +52,47 @@ pub fn shortcut_command_for(path: &Path, snap: bool) -> String {
     format!("\"{path}\" toggle")
 }
 
+/// Asks an EWMH window manager to keep an X11 window above others
+/// (`_NET_WM_STATE_ABOVE`). GPUI has no always-on-top window level on X11.
+/// Sets the state property (read when the window is mapped) and sends the
+/// add request (for a window that is already mapped). Best effort.
+#[cfg(target_os = "linux")]
+pub fn keep_above_x11(window: u32) {
+    use x11_dl::xlib;
+    let Ok(x) = xlib::Xlib::open() else { return };
+    // SAFETY: a private display connection, valid pointers, closed below.
+    unsafe {
+        let display = (x.XOpenDisplay)(std::ptr::null());
+        if display.is_null() {
+            return;
+        }
+        let atom = |name: &str| {
+            let name = std::ffi::CString::new(name).unwrap();
+            (x.XInternAtom)(display, name.as_ptr(), xlib::False)
+        };
+        let (state, above) = (atom("_NET_WM_STATE"), atom("_NET_WM_STATE_ABOVE"));
+        let root = (x.XDefaultRootWindow)(display);
+        let target = window as xlib::Window;
+        (x.XChangeProperty)(display, target, state, xlib::XA_ATOM, 32, xlib::PropModeAppend,
+            (&above as *const xlib::Atom).cast(), 1);
+        let mut event: xlib::XEvent = std::mem::zeroed();
+        event.client_message = xlib::XClientMessageEvent {
+            type_: xlib::ClientMessage,
+            serial: 0,
+            send_event: xlib::True,
+            display,
+            window: target,
+            message_type: state,
+            format: 32,
+            data: xlib::ClientMessageData::from([1, above as i64, 0, 1, 0]), // add, ABOVE, source: app
+        };
+        (x.XSendEvent)(display, root, xlib::False,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask, &mut event);
+        (x.XFlush)(display);
+        (x.XCloseDisplay)(display);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

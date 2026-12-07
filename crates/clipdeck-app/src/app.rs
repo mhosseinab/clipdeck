@@ -123,15 +123,38 @@ fn show_overlay(cx: &mut App) {
         show: true,
         app_id: Some(clipdeck_daemon::APP_ID.into()),
         window_background: gpui::WindowBackgroundAppearance::Transparent,
+        // A floating panel: no window-manager title bar; the overlay draws
+        // its own close button.
+        window_decorations: Some(gpui::WindowDecorations::Client),
         ..Default::default()
     };
     match cx.open_window(options, |window, cx| cx.new(|cx| OverlayView::new(model, window, cx))) {
         Ok(handle) => {
-            handle.update(cx, |view, window, cx| view.focus(window, cx)).ok();
+            handle.update(cx, |view, window, cx| {
+                view.focus(window, cx);
+                keep_above(window);
+            }).ok();
             cx.global_mut::<Shell>().overlay = Some(handle);
         }
         Err(error) => eprintln!("cannot open overlay: {error}"),
     }
+}
+
+/// The overlay floats above other windows (§13.2). Wayland has no protocol
+/// for this (GNOME runs ClipDeck under XWayland for it); macOS and Windows
+/// get it from GPUI's floating window kind.
+fn keep_above(window: &gpui::Window) {
+    #[cfg(target_os = "linux")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Xcb(h)) => clipdeck_daemon::platform::keep_above_x11(h.window.get()),
+            Ok(RawWindowHandle::Xlib(h)) => clipdeck_daemon::platform::keep_above_x11(h.window as u32),
+            _ => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
 }
 
 fn close_overlay(cx: &mut App) {
@@ -142,7 +165,13 @@ fn close_overlay(cx: &mut App) {
 
 /// Called by the overlay when its window goes away without a Hide event
 /// (window manager close): keep state consistent, keep the daemon alive.
-pub fn overlay_closed(cx: &mut App) {
+pub fn overlay_closed(released: gpui::WindowId, cx: &mut App) {
+    // The release is deferred: a newer overlay may already be open. Only the
+    // current window's release may clear the handle or hide (§13.2).
+    let current = cx.global::<Shell>().overlay.map(|h| h.window_id());
+    if !release_is_current(released, current) {
+        return;
+    }
     cx.global_mut::<Shell>().overlay = None;
     let model = model(cx);
     let visible = model.read(cx).ctl.visible;
@@ -187,8 +216,18 @@ pub fn close_settings(cx: &mut App) {
     with_ctl(cx, |ctl| ctl.settings_back());
 }
 
-pub fn settings_closed(cx: &mut App) {
-    cx.global_mut::<Shell>().settings = None;
+pub fn settings_closed(released: gpui::WindowId, cx: &mut App) {
+    let current = cx.global::<Shell>().settings.map(|h| h.window_id());
+    if release_is_current(released, current) {
+        cx.global_mut::<Shell>().settings = None;
+    }
+}
+
+/// A released window's deferred cleanup applies only to the window it closed.
+/// A window removed by `close_overlay` already cleared its handle, so it
+/// matches nothing and leaves a newer window alone.
+fn release_is_current<T: PartialEq>(released: T, current: Option<T>) -> bool {
+    current == Some(released)
 }
 
 fn save_image(id: String, cx: &mut App) {
@@ -301,4 +340,17 @@ pub fn run() {
         }
     });
     let _ = std::fs::remove_file(socket);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stale_window_release_never_touches_the_newer_window() {
+        // Old overlay (1) released after a new one (2) opened: ignored.
+        assert!(!super::release_is_current(1, Some(2)));
+        // Already cleared by close_overlay: ignored.
+        assert!(!super::release_is_current(1, None));
+        // The current window closed by the window manager: handled.
+        assert!(super::release_is_current(2, Some(2)));
+    }
 }

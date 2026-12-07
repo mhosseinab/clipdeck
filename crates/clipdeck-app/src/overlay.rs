@@ -74,7 +74,10 @@ impl OverlayView {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.observe(&model, |_, _, cx| cx.notify()),
-            cx.on_release(|_, cx| cx.defer(crate::app::overlay_closed)),
+            {
+                let id = window.window_handle().window_id();
+                cx.on_release(move |_, cx| cx.defer(move |cx| crate::app::overlay_closed(id, cx)))
+            },
             cx.observe_window_appearance(window, |_, _, cx| crate::app::process_commands(cx)),
         ];
         Self { model, focus: cx.focus_handle(), strip: ScrollHandle::new(), text: TextSurface::default(), shown_selection: None, text_stage: dump_text_stage(), _subscriptions: subscriptions }
@@ -495,6 +498,7 @@ impl OverlayView {
                 chip("toggle-stack-panel", format!("Stack {stacked}"), stack_open, cx)
                     .on_click(|_, _, cx| with_ctl(cx, |c| c.stack_panel = !c.stack_panel)),
             )
+            .child(close_button(c))
     }
 
     fn strip_view(&mut self, c: &Colors, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1086,4 +1090,25 @@ pub(crate) fn is_text_input_key(surface: &mut clipdeck_ui::TextSurface, keystrok
     let m = &keystroke.modifiers;
     !(m.control || m.platform || m.alt || m.function)
         && keystroke.key_char.as_deref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control))
+}
+
+/// The overlay has no window-manager title bar; this red button closes it
+/// (hides the overlay, like Esc).
+fn close_button(c: &Colors) -> impl IntoElement {
+    let (soft, danger, on) = (c.danger_soft, c.danger, c.on_accent);
+    div()
+        .id("overlay-close")
+        .flex_none()
+        .size(px(28.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(soft)
+        .text_color(danger)
+        .text_size(px(16.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(danger).text_color(on))
+        .child("×")
+        .on_click(|_, _, cx| with_ctl(cx, |c| c.hide()))
 }
