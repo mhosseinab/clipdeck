@@ -521,6 +521,223 @@ fn validate_encryption_policy(policy: &Value, checks: &mut Checks) -> Result<()>
     Ok(())
 }
 
+fn route_key(context: &str, key: &str, mods: &[&str]) -> &'static str {
+    let primary = mods.contains(&"primary");
+    let shift = mods.contains(&"shift");
+    match context {
+        "strip" => match (key, primary, shift) {
+            ("ArrowLeft", false, _) => "selectPrev",
+            ("ArrowRight", false, _) => "selectNext",
+            ("Tab", false, false) => "selectNext",
+            ("Tab", false, true) => "selectPrev",
+            ("Enter", false, false) => "copyClose",
+            ("Enter", false, true) => "copyPlainClose",
+            ("KeyC", true, _) => "copy",
+            ("KeyE", true, _) => "edit",
+            ("KeyS", true, _) => "toggleStack",
+            ("KeyP", true, _) => "togglePin",
+            ("KeyF", true, _) => "focusSearch",
+            ("KeyA", true, _) => "selectQuery",
+            ("Delete", false, _) => "delete",
+            ("Backspace", false, _) => "queryPop",
+            ("ContextMenu", false, _) => "openMenu",
+            ("F10", false, true) => "openMenu",
+            ("Escape", _, _) => "close",
+            (k, false, _) if k.starts_with("Key") || k.starts_with("Digit") => "queryPush",
+            _ => "ignore",
+        },
+        "menu" => match key {
+            "ArrowDown" => "menuNext",
+            "ArrowUp" => "menuPrev",
+            "ArrowRight" => "submenuOpen",
+            "ArrowLeft" => "submenuClose",
+            "Enter" => "menuActivate",
+            "Escape" => "menuClose",
+            _ => "ignore",
+        },
+        "dialog" => match key {
+            "Escape" => "dialogCancel",
+            "Enter" => "dialogConfirm",
+            _ => "ignore",
+        },
+        "editor" => match (key, primary) {
+            ("Enter", true) => "editorSave",
+            ("Enter", false) => "insertNewline",
+            ("Escape", _) => "editorCancel",
+            _ => "ignore",
+        },
+        "text" => match (key, primary, shift) {
+            ("KeyC", true, _) => "copySelection",
+            ("KeyX", true, _) => "cutSelection",
+            ("KeyV", true, _) => "paste",
+            ("KeyA", true, _) => "selectAll",
+            ("ArrowLeft", false, true) => "extendLeft",
+            ("ArrowRight", false, true) => "extendRight",
+            ("ContextMenu", false, _) => "openTextMenu",
+            _ => "ignore",
+        },
+        "settings" if key == "Escape" => "settingsBack",
+        "recording" if key == "Escape" => "recordCancel",
+        _ => "ignore",
+    }
+}
+
+/// Independent model of §13.4 text input: the buffer is UTF-16 code units.
+struct InputModel {
+    units: Vec<u16>,
+    anchor: usize,
+    caret: usize,
+    marked: Option<(usize, usize)>,
+    multiline: bool,
+}
+
+impl InputModel {
+    fn target(&self, range: &Value) -> (usize, usize) {
+        match range.as_array() {
+            Some(r) => (r[0].as_u64().unwrap_or(0) as usize, r[1].as_u64().unwrap_or(0) as usize),
+            None => self.marked.unwrap_or((self.anchor.min(self.caret), self.anchor.max(self.caret))),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<u16> {
+        let text = if self.multiline { text.replace("\r\n", "\n") } else { text.replace('\r', " ").replace('\n', " ") };
+        text.encode_utf16().collect()
+    }
+
+    fn apply(&mut self, op: &Value) {
+        let op = op.as_array().cloned().unwrap_or_default();
+        match op.first().and_then(Value::as_str) {
+            Some("commit") => {
+                let (a, b) = self.target(&op[1]);
+                let new = self.encode(op[2].as_str().unwrap_or(""));
+                self.units.splice(a..b, new.iter().copied());
+                self.caret = a + new.len();
+                self.anchor = self.caret;
+                self.marked = None;
+            }
+            Some("mark") => {
+                let (a, b) = self.target(&op[1]);
+                let new = self.encode(op[2].as_str().unwrap_or(""));
+                self.units.splice(a..b, new.iter().copied());
+                self.marked = (!new.is_empty()).then_some((a, a + new.len()));
+                match op[3].as_array() {
+                    Some(sel) => {
+                        self.anchor = a + sel[0].as_u64().unwrap_or(0) as usize;
+                        self.caret = a + sel[1].as_u64().unwrap_or(0) as usize;
+                    }
+                    None => {
+                        self.caret = a + new.len();
+                        self.anchor = self.caret;
+                    }
+                }
+            }
+            Some("unmark") => self.marked = None,
+            _ => {}
+        }
+    }
+
+    fn result(&self) -> Value {
+        json!({
+            "text": String::from_utf16_lossy(&self.units),
+            "marked": self.marked.map(|(a, b)| json!([a, b])).unwrap_or(Value::Null),
+            "selection": [self.anchor.min(self.caret), self.anchor.max(self.caret)],
+        })
+    }
+}
+
+fn text_menu(kind: &str, text_len: u64, selection: (u64, u64), clipboard: bool) -> Vec<(&'static str, bool)> {
+    let selected = selection.0 != selection.1;
+    let has_text = text_len > 0;
+    if kind == "input" {
+        vec![("cut", selected), ("copy", selected), ("paste", clipboard), ("sep", true), ("selectAll", has_text), ("clear", has_text)]
+    } else {
+        vec![("copy", selected), ("selectAll", has_text)]
+    }
+}
+
+fn menu_rows(kind: &str, pinned: bool, stacked: bool, in_board: bool) -> Vec<&'static str> {
+    let mut rows = vec!["copyClose", "copy", "copyPlain", "sep"];
+    if kind != "image" && kind != "file" {
+        rows.push("edit");
+    }
+    rows.push(if pinned { "unpin" } else { "pin" });
+    rows.push(if stacked { "unstack" } else { "stack" });
+    rows.push("moveToBoard");
+    rows.push("sep");
+    match kind {
+        "link" => rows.extend(["openLink", "sep"]),
+        "image" => rows.extend(["saveImage", "sep"]),
+        "color" => rows.extend(["copyHex", "copyRgb", "sep"]),
+        _ => {}
+    }
+    if in_board {
+        rows.push("removeFromBoard");
+    }
+    rows.push("delete");
+    rows
+}
+
+fn parse_color(content: &str) -> Option<(u8, u8, u8, Option<f64>)> {
+    let t = trim(content);
+    if let Some(hex) = t.strip_prefix('#') {
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let expand: String = match hex.len() {
+            3 | 4 => hex.chars().flat_map(|c| [c, c]).collect(),
+            6 | 8 => hex.to_owned(),
+            _ => return None,
+        };
+        let byte = |i: usize| u8::from_str_radix(&expand[i..i + 2], 16).ok();
+        let alpha = if expand.len() == 8 { Some(f64::from(byte(6)?) / 255.0) } else { None };
+        return Some((byte(0)?, byte(2)?, byte(4)?, alpha));
+    }
+    let inner = t.strip_prefix("rgba(").or_else(|| t.strip_prefix("rgb("))?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let channel = |p: &str| p.parse::<u8>().ok();
+    let alpha = match parts.get(3) {
+        Some(a) => Some(a.parse::<f64>().ok().filter(|a| (0.0..=1.0).contains(a))?),
+        None => None,
+    };
+    Some((channel(parts[0])?, channel(parts[1])?, channel(parts[2])?, alpha))
+}
+
+fn color_hex(content: &str) -> Value {
+    match parse_color(content) {
+        Some((r, g, b, None)) => json!(format!("#{r:02X}{g:02X}{b:02X}")),
+        Some((r, g, b, Some(a))) => json!(format!("#{r:02X}{g:02X}{b:02X}{:02X}", (a * 255.0).round() as u8)),
+        None => Value::Null,
+    }
+}
+
+fn color_rgb(content: &str) -> Value {
+    match parse_color(content) {
+        Some((r, g, b, None)) => json!(format!("rgb({r}, {g}, {b})")),
+        Some((r, g, b, Some(a))) => {
+            let a = format!("{:.3}", a);
+            let a = a.trim_end_matches('0').trim_end_matches('.');
+            json!(format!("rgba({r}, {g}, {b}, {a})"))
+        }
+        None => Value::Null,
+    }
+}
+
+fn chip_types(chip: &str) -> Vec<&'static str> {
+    match chip {
+        "all" => vec!["text", "html", "link", "code", "image", "color", "file"],
+        "text" => vec!["text", "html"],
+        "link" => vec!["link"],
+        "code" => vec!["code"],
+        "image" => vec!["image"],
+        "color" => vec!["color"],
+        "file" => vec!["file"],
+        _ => vec![],
+    }
+}
+
 fn validate(root: &Path) -> Result<Checks> {
     let mut checks = Checks::default();
     let mut fixtures = BTreeMap::new();
@@ -690,6 +907,60 @@ fn validate(root: &Path) -> Result<Checks> {
             &case["expected"],
             label("hooks", case, "parse"),
         );
+    }
+    for case in array(fixture("keymap")?, "cases")? {
+        let mods: Vec<&str> = array(case, "mods")?.iter().filter_map(Value::as_str).collect();
+        checks.equal(
+            json!(route_key(string(case, "context")?, string(case, "key")?, &mods)),
+            &case["expected"],
+            label("keymap", case, "action"),
+        );
+    }
+    let menu = fixture("context-menu")?;
+    for case in array(menu, "cases")? {
+        checks.equal(
+            json!(menu_rows(string(case, "type")?, truthy(&case["pinned"]), truthy(&case["stacked"]), truthy(&case["inBoard"]))),
+            &case["expected"],
+            label("context-menu", case, "rows"),
+        );
+    }
+    for case in array(menu, "colorConversion")? {
+        checks.equal(color_hex(string(case, "content")?), &case["hex"], label("context-menu", case, "hex"));
+        checks.equal(color_rgb(string(case, "content")?), &case["rgb"], label("context-menu", case, "rgb"));
+    }
+    let filter = fixture("type-filter")?;
+    checks.equal(
+        json!(["all", "text", "link", "code", "image", "color", "file"]),
+        &filter["chips"],
+        "type-filter: chip order",
+    );
+    for case in array(filter, "cases")? {
+        checks.equal(json!(chip_types(string(case, "chip")?)), &case["expected"], label("type-filter", case, "types"));
+    }
+    let text = fixture("text-menu")?;
+    for case in array(&text, "cases")? {
+        let sel = case["selection"].as_array().ok_or("selection pair")?;
+        let pair = (sel[0].as_u64().ok_or("start")?, sel[1].as_u64().ok_or("end")?);
+        let rows: Vec<Value> = text_menu(string(case, "kind")?, case["textLen"].as_u64().ok_or("textLen")?, pair, truthy(&case["clipboard"]))
+            .into_iter().map(|(id, on)| json!([id, on])).collect();
+        checks.equal(json!(rows), &case["expected"], label("text-menu", case, "rows"));
+    }
+    for case in array(fixture("text-input")?, "cases")? {
+        let mut model = InputModel {
+            units: string(case, "text")?.encode_utf16().collect(),
+            anchor: case["anchor"].as_u64().ok_or("anchor")? as usize,
+            caret: case["caret"].as_u64().ok_or("caret")? as usize,
+            marked: None,
+            multiline: truthy(&case["multiline"]),
+        };
+        for op in case["ops"].as_array().ok_or("ops")? {
+            model.apply(op);
+        }
+        checks.equal(model.result(), &case["expected"], label("text-input", case, "result"));
+    }
+    for case in array(&text, "cardRightClick")? {
+        let menu = if truthy(&case["cardHasSelection"]) { "textMenu" } else { "cardMenu" };
+        checks.equal(json!(menu), &case["expected"], label("text-menu", case, "right-click"));
     }
     for case in array(fixture("accelerators")?, "recording")? {
         checks.equal(
@@ -957,7 +1228,7 @@ mod tests {
         )
         .unwrap();
         let checks = validate(&tree.0).unwrap();
-        assert_eq!(checks.count, 244);
+        assert_eq!(checks.count, 334);
         assert_eq!(checks.failures, 1);
     }
 
@@ -987,7 +1258,7 @@ mod tests {
     #[test]
     fn repository_fixture_tree_retains_all_checks() {
         let result = validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-        assert_eq!(result.count, 244);
+        assert_eq!(result.count, 334);
         assert_eq!(result.failures, 0);
     }
 }

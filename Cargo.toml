@@ -1,0 +1,45 @@
+# ClipDeck workspace (GPUI app for Linux, macOS and Windows). See
+# docs/decisions/ADR-0001-gpui-multiplatform.md. The legacy Linux app in
+# apps/linux is a separate workspace kept until the parity check passes.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["apps/linux", "spec", "vendor"]
+
+[workspace.package]
+version = "3.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/mhosseinab/clipdeck"
+
+[workspace.dependencies]
+clipdeck-core = { path = "crates/clipdeck-core" }
+clipdeck-daemon = { path = "crates/clipdeck-daemon" }
+clipdeck-theme = { path = "crates/clipdeck-theme" }
+clipdeck-ui = { path = "crates/clipdeck-ui" }
+
+# GPUI pinned to one Zed revision (shared with pustman). All three must match.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "0cc1ffb6b324165ec173a016c5548520c1eeb7ec" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "0cc1ffb6b324165ec173a016c5548520c1eeb7ec", features = ["font-kit", "wayland", "x11"] }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+png = "0.17"
+futures = "0.3"
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+global-hotkey = "0.6"
+keyring = "4.2.0"
+tray-icon = { version = "0.21", default-features = false }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Linux text-system fix (flag and other emoji sequences in the fallback
+# chain); see vendor/gpui_wgpu/PATCHES.md. Drop once upstream has it.
+[patch."https://github.com/zed-industries/zed"]
+gpui_wgpu = { path = "vendor/gpui_wgpu" }

@@ -1,0 +1,304 @@
+//! GPUI shell: daemon start-up, the event pump into the one dispatcher, and
+//! the window lifecycle (overlay recreated on show, closed on hide; settings
+//! in its own window).
+
+use crate::controller::{Command, Controller, Ports};
+use crate::overlay::OverlayView;
+use crate::settings::SettingsView;
+use crate::thumbnails::ThumbnailCache;
+use clipdeck_daemon::events::{self, AppEvent};
+use clipdeck_daemon::state::AppState;
+use clipdeck_theme::{Theme, ThemeMode};
+use futures::StreamExt;
+use gpui::{
+    point, prelude::*, px, size, App, Bounds, Entity, Global, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions,
+};
+
+pub const OVERLAY_SIZE: (f32, f32) = (1120., 440.);
+pub const SETTINGS_SIZE: (f32, f32) = (880., 640.);
+
+/// Shared state of the GPUI layer. `ctl` is the only mutable app state.
+pub struct Model {
+    pub ctl: Controller,
+    pub thumbs: ThumbnailCache,
+}
+
+struct Shell {
+    model: Entity<Model>,
+    overlay: Option<WindowHandle<OverlayView>>,
+    settings: Option<WindowHandle<SettingsView>>,
+}
+
+impl Global for Shell {}
+
+pub fn model(cx: &App) -> Entity<Model> {
+    cx.global::<Shell>().model.clone()
+}
+
+/// Applies one event through the dispatcher, then runs window commands.
+pub fn dispatch(event: AppEvent, cx: &mut App) {
+    let model = model(cx);
+    model.update(cx, |m, cx| {
+        m.ctl.apply(event);
+        cx.notify();
+    });
+    process_commands(cx);
+}
+
+/// Runs a closure against the controller, then window commands.
+pub fn with_ctl(cx: &mut App, f: impl FnOnce(&mut Controller)) {
+    let model = model(cx);
+    model.update(cx, |m, cx| {
+        f(&mut m.ctl);
+        cx.notify();
+    });
+    process_commands(cx);
+}
+
+pub fn process_commands(cx: &mut App) {
+    let model = model(cx);
+    loop {
+        let commands = model.update(cx, |m, _| m.ctl.drain_commands());
+        if commands.is_empty() {
+            break;
+        }
+        for command in commands {
+            match command {
+                Command::ShowOverlay => show_overlay(cx),
+                Command::HideOverlay => close_overlay(cx),
+                Command::OpenSettings => open_settings(cx),
+                Command::Quit => cx.quit(),
+                Command::OpenUrl(url) => {
+                    if let Err(error) = clipdeck_daemon::platform::open_url(&url) {
+                        model.update(cx, |m, _| m.ctl.notice = Some(format!("Cannot open link: {error}")));
+                    }
+                }
+                Command::SaveImage { id } => save_image(id, cx),
+                Command::Redraw => {}
+            }
+        }
+    }
+    sync_theme(cx);
+}
+
+/// Keeps the theme global in step with the saved setting.
+fn sync_theme(cx: &mut App) {
+    let mode = ThemeMode::from_setting(&model(cx).read(cx).ctl.app.settings().theme);
+    let appearance = cx.window_appearance();
+    let theme = cx.global::<Theme>();
+    if theme.mode != mode || theme.is_dark != mode.is_dark(appearance) {
+        cx.update_global::<Theme, _>(|theme, _| theme.apply(mode, appearance));
+        cx.refresh_windows();
+    }
+}
+
+fn overlay_bounds(cx: &App) -> Bounds<gpui::Pixels> {
+    let (w, h) = OVERLAY_SIZE;
+    match cx.primary_display() {
+        Some(display) => {
+            let area = display.bounds();
+            let x = area.origin.x + (area.size.width - px(w)) / 2.;
+            let y = area.origin.y + area.size.height - px(h) - px(48.);
+            Bounds::new(point(x, y), size(px(w), px(h)))
+        }
+        None => Bounds::centered(None, size(px(w), px(h)), cx),
+    }
+}
+
+fn show_overlay(cx: &mut App) {
+    if let Some(handle) = cx.global::<Shell>().overlay {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let model = model(cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(overlay_bounds(cx))),
+        titlebar: None,
+        kind: WindowKind::Floating,
+        is_movable: false,
+        is_resizable: false,
+        focus: true,
+        show: true,
+        app_id: Some(clipdeck_daemon::APP_ID.into()),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    match cx.open_window(options, |window, cx| cx.new(|cx| OverlayView::new(model, window, cx))) {
+        Ok(handle) => {
+            handle.update(cx, |view, window, cx| view.focus(window, cx)).ok();
+            cx.global_mut::<Shell>().overlay = Some(handle);
+        }
+        Err(error) => eprintln!("cannot open overlay: {error}"),
+    }
+}
+
+fn close_overlay(cx: &mut App) {
+    if let Some(handle) = cx.global_mut::<Shell>().overlay.take() {
+        handle.update(cx, |_, window, _| window.remove_window()).ok();
+    }
+}
+
+/// Called by the overlay when its window goes away without a Hide event
+/// (window manager close): keep state consistent, keep the daemon alive.
+pub fn overlay_closed(cx: &mut App) {
+    cx.global_mut::<Shell>().overlay = None;
+    let model = model(cx);
+    let visible = model.read(cx).ctl.visible;
+    if visible {
+        with_ctl(cx, |ctl| ctl.hide());
+    }
+}
+
+fn open_settings(cx: &mut App) {
+    close_overlay(cx);
+    let model = model(cx);
+    model.update(cx, |m, _| m.ctl.visible = false);
+    if let Some(handle) = cx.global::<Shell>().settings {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let (w, h) = SETTINGS_SIZE;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+        titlebar: Some(TitlebarOptions { title: Some("ClipDeck Settings".into()), ..Default::default() }),
+        focus: true,
+        show: true,
+        app_id: Some(clipdeck_daemon::APP_ID.into()),
+        window_min_size: Some(size(px(720.), px(520.))),
+        ..Default::default()
+    };
+    match cx.open_window(options, |window, cx| cx.new(|cx| SettingsView::new(model, window, cx))) {
+        Ok(handle) => {
+            handle.update(cx, |view, window, cx| view.focus(window, cx)).ok();
+            cx.global_mut::<Shell>().settings = Some(handle);
+        }
+        Err(error) => eprintln!("cannot open settings: {error}"),
+    }
+}
+
+/// Settings Back: close the settings window, keep the draft, show the overlay.
+pub fn close_settings(cx: &mut App) {
+    if let Some(handle) = cx.global_mut::<Shell>().settings.take() {
+        handle.update(cx, |_, window, _| window.remove_window()).ok();
+    }
+    with_ctl(cx, |ctl| ctl.settings_back());
+}
+
+pub fn settings_closed(cx: &mut App) {
+    cx.global_mut::<Shell>().settings = None;
+}
+
+fn save_image(id: String, cx: &mut App) {
+    let model = model(cx);
+    let Some((name, bytes)) = model.read(cx).ctl.app.store.find(&id).and_then(|item| {
+        let name = item.image_file?;
+        let bytes = model.read(cx).ctl.app.store.image_bytes(&name)?;
+        Some((name, bytes))
+    }) else {
+        return;
+    };
+    let suggested = if name.ends_with(".png") { name } else { format!("{name}.png") };
+    let home = dirs_home();
+    let answer = cx.prompt_for_new_path(&home, Some(&suggested));
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(path))) = answer.await {
+            let result = std::fs::write(&path, bytes);
+            cx.update(|cx| {
+                let message = match result {
+                    Ok(()) => format!("Saved {}", path.display()),
+                    Err(error) => format!("Cannot save image: {error}"),
+                };
+                with_ctl(cx, |ctl| ctl.notice = Some(message));
+            });
+        }
+    })
+    .detach();
+}
+
+pub fn dirs_home() -> std::path::PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(Into::into).unwrap_or_else(|| ".".into())
+}
+
+/// Daemon entry: lock the profile, start producers, run GPUI.
+pub fn run() {
+    let data = clipdeck_daemon::profile::user_data();
+    let _lock = clipdeck_daemon::profile::lock_daemon_profile(&data).unwrap_or_else(|error| {
+        eprintln!("ClipDeck profile is already in use or unavailable: {error}");
+        std::process::exit(1);
+    });
+    let socket = clipdeck_daemon::profile::prepare_control_socket(&data).unwrap_or_else(|error| {
+        eprintln!("cannot prepare ClipDeck control socket: {error}");
+        std::process::exit(1);
+    });
+    let listener = clipdeck_daemon::profile::bind_control_listener(&socket).unwrap_or_else(|error| {
+        eprintln!("cannot bind ClipDeck control socket {}: {error}", socket.display());
+        std::process::exit(1);
+    });
+    let app = AppState::try_open_for_daemon(&data).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    if app.settings().launch_at_login {
+        clipdeck_daemon::autostart::apply(true, &clipdeck_daemon::profile::exe_path()).ok();
+    }
+    // GNOME Wayland has no always-on-top for clients; prefer XWayland there.
+    let force_x11 = std::env::var("CLIPDECK_FORCE_X11").ok().map(|v| v != "0");
+    if clipdeck_daemon::profile::prefer_x11(
+        force_x11,
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+    ) {
+        // SAFETY: single-threaded at this point; no other thread reads the environment yet.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+
+    let (proxy, mut receiver) = events::channel();
+    clipdeck_daemon::profile::spawn_control_server(listener, proxy.clone());
+    let watching = app.settings().watch_enabled && app.privacy.configured;
+    let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+    clipdeck_daemon::worker::spawn(proxy.clone(), worker_rx, watching);
+    let (accel_tx, accel_rx) = std::sync::mpsc::channel();
+    clipdeck_daemon::hotkey::spawn(proxy.clone(), accel_rx, app.settings().shortcut.clone());
+    let pages = clipdeck_daemon::page_loader::spawn(app.store.path().to_path_buf(), app.store.encryption_key(), proxy.clone());
+    let tray = crate::tray::spawn(proxy.clone());
+    let show_first = !app.privacy.configured || std::env::var_os("CLIPDECK_ENCRYPTION_RESTART").is_some();
+    let theme = ThemeMode::from_setting(&app.settings().theme);
+
+    let ports = Ports { events: Some(proxy.clone()), worker: Some(worker_tx), accel: Some(accel_tx), pages: Some(pages) };
+    gpui_platform::application().run(move |cx: &mut App| {
+        // The daemon outlives its windows (overlay closes on hide).
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
+        if let Err(error) = clipdeck_theme::init(theme, cx) {
+            eprintln!("cannot load theme: {error}");
+            cx.quit();
+            return;
+        }
+        let controller = Controller::new(app, ports);
+        let model = cx.new(|_| Model { ctl: controller, thumbs: ThumbnailCache::default() });
+        cx.set_global(Shell { model: model.clone(), overlay: None, settings: None });
+        if let Some(tray) = tray {
+            tray.start(&model.read(cx).ctl);
+            cx.observe(&model, move |model, cx| tray.update(&model.read(cx).ctl)).detach();
+        }
+        cx.spawn(async move |cx| {
+            while let Some(event) = receiver.next().await {
+                cx.update(|cx| dispatch(event, cx));
+            }
+        })
+        .detach();
+        if show_first {
+            dispatch(AppEvent::Show, cx);
+        }
+        if std::env::var_os("CLIPDECK_DUMP_UI").is_some() {
+            if let Ok(spec) = std::env::var("CLIPDECK_DUMP_STATE") {
+                dispatch(AppEvent::Show, cx);
+                with_ctl(cx, |ctl| ctl.pending_stage = Some(spec));
+            }
+        }
+    });
+    let _ = std::fs::remove_file(socket);
+}

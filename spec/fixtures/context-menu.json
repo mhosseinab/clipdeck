@@ -1,0 +1,29 @@
+{
+  "fixture": "context-menu",
+  "specRef": "spec/behavior.md#131-card-context-menu",
+  "description": "Visible card context-menu rows in order. 'sep' is a separator; separators never lead, trail or repeat. edit is hidden for image and file. pin/unpin and stack/unstack follow item state. removeFromBoard appears only when the current view is a board. Type rows: link -> openLink; image -> saveImage; color -> copyHex, copyRgb.",
+  "cases": [
+    { "id": "text-history", "type": "text", "pinned": false, "stacked": false, "inBoard": false,
+      "expected": ["copyClose","copy","copyPlain","sep","edit","pin","stack","moveToBoard","sep","delete"] },
+    { "id": "html-pinned-stacked", "type": "html", "pinned": true, "stacked": true, "inBoard": false,
+      "expected": ["copyClose","copy","copyPlain","sep","edit","unpin","unstack","moveToBoard","sep","delete"] },
+    { "id": "link-in-board", "type": "link", "pinned": false, "stacked": false, "inBoard": true,
+      "expected": ["copyClose","copy","copyPlain","sep","edit","pin","stack","moveToBoard","sep","openLink","sep","removeFromBoard","delete"] },
+    { "id": "image-no-edit", "type": "image", "pinned": false, "stacked": false, "inBoard": false,
+      "expected": ["copyClose","copy","copyPlain","sep","pin","stack","moveToBoard","sep","saveImage","sep","delete"] },
+    { "id": "color-rows", "type": "color", "pinned": false, "stacked": false, "inBoard": false,
+      "expected": ["copyClose","copy","copyPlain","sep","edit","pin","stack","moveToBoard","sep","copyHex","copyRgb","sep","delete"] },
+    { "id": "file-no-edit", "type": "file", "pinned": false, "stacked": false, "inBoard": false,
+      "expected": ["copyClose","copy","copyPlain","sep","pin","stack","moveToBoard","sep","delete"] },
+    { "id": "code-in-board", "type": "code", "pinned": true, "stacked": false, "inBoard": true,
+      "expected": ["copyClose","copy","copyPlain","sep","edit","unpin","stack","moveToBoard","sep","removeFromBoard","delete"] }
+  ],
+  "colorConversion": [
+    { "id": "hex6", "content": "#7C9CFF", "hex": "#7C9CFF", "rgb": "rgb(124, 156, 255)" },
+    { "id": "hex3", "content": "#fa0", "hex": "#FFAA00", "rgb": "rgb(255, 170, 0)" },
+    { "id": "hex8-alpha", "content": "#11223380", "hex": "#11223380", "rgb": "rgba(17, 34, 51, 0.502)" },
+    { "id": "rgb-input", "content": "rgb(1, 2, 3)", "hex": "#010203", "rgb": "rgb(1, 2, 3)" },
+    { "id": "rgba-input", "content": " rgba(255,0,0,0.5) ", "hex": "#FF000080", "rgb": "rgba(255, 0, 0, 0.5)" },
+    { "id": "unparseable", "content": "rgb(nope)", "hex": null, "rgb": null }
+  ]
+}

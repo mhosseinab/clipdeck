@@ -1,0 +1,8 @@
+# Windows builds link the C runtime statically, so clipdeck.exe needs no
+# Visual C++ redistributable. Vendored OpenSSL and SQLCipher follow this
+# flag (openssl-src and cc read the crt-static target feature).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
