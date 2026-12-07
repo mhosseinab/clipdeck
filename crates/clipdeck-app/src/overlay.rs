@@ -10,7 +10,7 @@ use clipdeck_core::{ClipItem, ItemType};
 use clipdeck_daemon::events::AppEvent;
 use clipdeck_theme::{colors, Colors};
 use clipdeck_ui::surface::{input, label, root_handlers};
-use clipdeck_ui::{button, chip, hint, menu_item, menu_separator, sidebar_item, ButtonKind, TextHost, TextMenuRow, TextSurface};
+use clipdeck_ui::{button, chip, hint, menu_item, menu_separator, ButtonKind, TextHost, TextMenuRow, TextSurface};
 use gpui::{
     anchored, deferred, div, img, point, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, ObjectFit, ScrollHandle, ScrollEvent, SharedString, Window,
@@ -19,7 +19,11 @@ use gpui::{
 pub const CARD_W: f32 = 232.;
 pub const CARD_GAP: f32 = 12.;
 pub const STRIDE: f32 = CARD_W + CARD_GAP;
-const SIDEBAR_W: f32 = 208.;
+/// Glass panel geometry: inner shapes are concentric with the window curve
+/// (inner radius = outer radius − padding).
+pub const PANEL_RADIUS: f32 = 26.;
+pub const PANEL_PAD: f32 = 12.;
+pub const INNER_RADIUS: f32 = PANEL_RADIUS - PANEL_PAD;
 const THUMB: (u32, u32) = (464, 300);
 
 pub struct OverlayView {
@@ -237,8 +241,8 @@ impl OverlayView {
             QueryPop | QueryPush => {}
             OpenMenu => {
                 let ctl = self.ctl(cx);
-                let x = SIDEBAR_W + 24. + (ctl.selected.saturating_sub(ctl.page_offset)) as f32 * STRIDE + f32::from(self.strip.offset().x);
-                with_ctl(cx, |c| c.open_menu(c.selected, (x.max(SIDEBAR_W), 140.)));
+                let x = PANEL_PAD + 16. + (ctl.selected.saturating_sub(ctl.page_offset)) as f32 * STRIDE + f32::from(self.strip.offset().x);
+                with_ctl(cx, |c| c.open_menu(c.selected, (x.max(PANEL_PAD), 140.)));
             }
             Close => {
                 if self.text.readonly_selected().is_some() {
@@ -301,10 +305,10 @@ impl Render for OverlayView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
-            .rounded(px(18.))
+            .rounded(px(PANEL_RADIUS))
             .border_1()
-            .border_color(c.border_subtle)
-            .bg(c.canvas)
+            .border_color(glass_edge(&c))
+            .bg(c.canvas.opacity(glass_alpha()))
             .text_color(c.text)
             .font(clipdeck_theme::ui_font())
             .overflow_hidden()
@@ -318,20 +322,14 @@ impl Render for OverlayView {
             self.shown_selection = Some(selection);
             self.scroll_to_selected(cx);
         }
-        let sidebar = self.sidebar(&c, cx);
         let toolbar = self.toolbar(&c, cx);
+        let boards = self.board_row(&c, cx);
         let strip = self.strip_view(&c, window, cx);
         let ctl = self.ctl(cx);
-        let mut root = root.flex().child(sidebar).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(toolbar)
-                .child(div().flex_1().min_h_0().flex().child(strip).children(ctl.stack_panel.then(|| stack_panel(ctl, &c, cx))))
-                .child(hint_bar(ctl, &c, cx)),
-        );
+        let mut root = root.flex().flex_col().p(px(PANEL_PAD)).gap(px(10.)).child(toolbar).child(boards).child(
+            div().flex_1().min_h_0().flex().gap(px(10.)).child(strip).children(ctl.stack_panel.then(|| stack_panel(ctl, &c, cx))),
+        )
+        .child(hint_bar(ctl, &c, cx));
         if let Some(menu) = ctl.menu.clone() {
             root = root.child(context_menu(&menu, ctl, &c, cx));
         }
@@ -349,113 +347,87 @@ impl Render for OverlayView {
 /* ===================== regions ===================== */
 
 impl OverlayView {
-    fn sidebar(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Second header row: views and boards as pills with counts, then
+    /// "+" for a new board; capture state and settings sit at the end.
+    fn board_row(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ctl = self.ctl(cx);
         let counts = ctl.counts.clone();
         let pinboards = ctl.app.store.pinboards.clone();
-        let current_view = ctl.view.clone();
+        let current = ctl.view.clone();
         let watching = ctl.watching();
-        let row = |id: &'static str, label: String, count: usize, view: View, cx: &mut Context<Self>| {
-            let active = self.ctl(cx).view == view;
-            sidebar_item(id, label, count, active, cx).on_click(move |_, _, cx| {
+        let stack_open = ctl.stack_panel;
+        let mut row = div().h(px(30.)).flex_none().flex().items_center().gap(px(6.)).overflow_hidden();
+        for (id, name, count, view, dot) in [
+            ("view-history", "History", counts.all, View::History, None),
+            ("view-pinned", "Pinned", counts.pinned, View::Pinned, Some(c.pin)),
+            ("view-stack", "Paste Stack", counts.stacked, View::Stack, Some(c.stack)),
+        ] {
+            let active = current == view;
+            row = row.child(pill(id.into(), name.into(), count, active, dot, c).on_click(move |_, _, cx| {
                 let view = view.clone();
                 with_ctl(cx, |c| c.set_view(view));
-            })
-        };
-        let mut boards = div().flex().flex_col().gap(px(2.));
+            }));
+        }
+        row = row.child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(c.border_subtle));
         for board in pinboards {
             let count = counts.boards.get(&board.id).copied().unwrap_or(0);
-            let active = current_view == View::Board(board.id.clone());
-            let id = board.id.clone();
-            let mut item = div().child(
-                sidebar_item(SharedString::from(format!("board-{}", board.id)), board.name.clone(), count, active, cx)
-                    .on_click(move |_, _, cx| {
-                        let view = View::Board(id.clone());
-                        with_ctl(cx, |c| c.set_view(view));
-                    }),
-            );
+            let view = View::Board(board.id.clone());
+            let active = current == view;
+            let id = SharedString::from(format!("board-{}", board.id));
+            row = row.child(pill(id, board.name.clone().into(), count, active, None, c).on_click(move |_, _, cx| {
+                let view = view.clone();
+                with_ctl(cx, |c| c.set_view(view));
+            }));
             if active {
                 let (rid, rname, did, dname) = (board.id.clone(), board.name.clone(), board.id.clone(), board.name.clone());
-                item = item.child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .pl(px(10.))
-                        .text_size(px(11.))
-                        .text_color(c.text_tertiary)
-                        .child(div().id("rename-board").cursor_pointer().hover(|s| s.text_color(c.text)).child("Rename").on_click(move |_, _, cx| {
-                            let dialog = Dialog::RenameBoard { id: rid.clone(), name: rname.clone() };
-                            with_ctl(cx, |c| c.dialog = Some(dialog));
-                        }))
-                        .child(div().id("delete-board").cursor_pointer().hover(|s| s.text_color(c.danger)).child("Delete").on_click(move |_, _, cx| {
-                            let dialog = Dialog::DeleteBoard { id: did.clone(), name: dname.clone() };
-                            with_ctl(cx, |c| c.dialog = Some(dialog));
-                        })),
-                );
+                row = row
+                    .child(link("rename-board", "Rename", c.text, c).on_click(move |_, _, cx| {
+                        let dialog = Dialog::RenameBoard { id: rid.clone(), name: rname.clone() };
+                        with_ctl(cx, |c| c.dialog = Some(dialog));
+                    }))
+                    .child(link("delete-board", "Delete", c.danger, c).on_click(move |_, _, cx| {
+                        let dialog = Dialog::DeleteBoard { id: did.clone(), name: dname.clone() };
+                        with_ctl(cx, |c| c.dialog = Some(dialog));
+                    }));
             }
-            boards = boards.child(item);
         }
+        row = row.child(
+            div()
+                .id("new-board")
+                .flex_none()
+                .size(px(28.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_dashed()
+                .border_color(c.border_control)
+                .text_color(c.text_secondary)
+                .text_size(px(15.))
+                .cursor_pointer()
+                .hover(|s| s.bg(glass_fill(c, 0.10)).text_color(c.text))
+                .child("+")
+                .on_click(|_, _, cx| {
+                    with_ctl(cx, |c| c.dialog = Some(Dialog::NewBoard { name: String::new(), then_move: None }));
+                }),
+        );
+        let stacked = counts.stacked;
         div()
-            .w(px(SIDEBAR_W))
             .flex_none()
-            .h_full()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .p(px(12.))
-            .bg(c.surface)
-            .border_r_1()
-            .border_color(c.border_subtle)
-            .child(div().px(px(10.)).pb(px(10.)).text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child("ClipDeck"))
-            .child(row("view-history", "History".into(), counts.all, View::History, cx))
-            .child(row("view-pinned", "Pinned".into(), counts.pinned, View::Pinned, cx))
-            .child(row("view-stack", "Paste Stack".into(), counts.stacked, View::Stack, cx))
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(row))
             .child(
-                div()
-                    .mt(px(12.))
-                    .px(px(10.))
-                    .flex()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(c.text_tertiary)
-                    .child("BOARDS")
-                    .child(div().id("new-board").cursor_pointer().hover(|s| s.text_color(c.text)).child("+ New").on_click(|_, _, cx| {
-                        with_ctl(cx, |c| c.dialog = Some(Dialog::NewBoard { name: String::new(), then_move: None }));
-                    })),
+                glass_button("toggle-stack-panel", format!("Stack {stacked}").into(), stack_open, None, c)
+                    .on_click(|_, _, cx| with_ctl(cx, |c| c.stack_panel = !c.stack_panel)),
             )
-            .child(div().id("boards").flex_1().overflow_y_scroll().child(boards))
             .child(
-                div()
-                    .id("watch")
-                    .px(px(10.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c.raised))
-                    .text_size(px(12.))
-                    .text_color(c.text_secondary)
-                    .child(div().size(px(8.)).rounded(px(4.)).bg(if watching { c.success } else { c.text_tertiary }))
-                    .child(if watching { "Capturing" } else { "Capture paused" })
+                glass_button("watch", if watching { "Capturing".into() } else { "Paused".into() }, false, Some(if watching { c.success } else { c.text_tertiary }), c)
                     .on_click(|_, _, cx| dispatch(AppEvent::ToggleWatch, cx)),
             )
-            .child(
-                div()
-                    .id("open-settings")
-                    .px(px(10.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c.raised))
-                    .text_size(px(12.))
-                    .text_color(c.text_secondary)
-                    .child("Settings…")
-                    .on_click(|_, _, cx| dispatch(AppEvent::OpenSettings, cx)),
-            )
+            .child(glass_button("open-settings", "Settings".into(), false, None, c).on_click(|_, _, cx| dispatch(AppEvent::OpenSettings, cx)))
     }
 
     fn toolbar(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -465,15 +437,15 @@ impl OverlayView {
         let search = div()
             .flex_1()
             .min_w(px(160.))
-            .h(px(32.))
-            .px(px(10.))
+            .h(px(38.))
+            .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .rounded(px(8.))
-            .bg(c.surface)
+            .rounded(px(INNER_RADIUS))
+            .bg(glass_fill(c, 0.06))
             .border_1()
-            .border_color(if query.is_empty() { c.border_subtle } else { c.border_focus })
+            .border_color(if query.is_empty() { gpui::transparent_black() } else { c.border_focus })
             .text_size(px(13.))
             .child(div().text_color(c.text_tertiary).child("⌕"))
             .child(field);
@@ -481,24 +453,7 @@ impl OverlayView {
             chip(SharedString::from(format!("chip-{}", ch.id())), ch.label(), ctl.chip == ch, cx)
                 .on_click(move |_, _, cx| with_ctl(cx, |c| c.set_chip(ch)))
         }));
-        let stacked = ctl.counts.stacked;
-        let stack_open = ctl.stack_panel;
-        div()
-            .h(px(56.))
-            .flex_none()
-            .px(px(16.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .border_b_1()
-            .border_color(c.border_subtle)
-            .child(search)
-            .child(chips)
-            .child(
-                chip("toggle-stack-panel", format!("Stack {stacked}"), stack_open, cx)
-                    .on_click(|_, _, cx| with_ctl(cx, |c| c.stack_panel = !c.stack_panel)),
-            )
-            .child(close_button(c))
+        div().flex_none().flex().items_center().gap(px(10.)).child(search).child(chips).child(close_button(c))
     }
 
     fn strip_view(&mut self, c: &Colors, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -538,66 +493,90 @@ impl OverlayView {
             .overflow_x_scroll()
             .track_scroll(&self.strip)
             .on_scroll(cx.listener(Self::on_wheel))
-            .px(px(16.))
-            .py(px(14.))
             .flex()
             .gap(px(CARD_GAP))
             .children(cards)
             .into_any_element()
     }
 
+    /// A full-bleed preview card: the clip fills the card, source and age
+    /// float on top, and the caption fades in over the preview's bottom edge.
     fn card(&mut self, item: &ClipItem, index: usize, selected: bool, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let accent = c.for_type(item.item_type.as_str());
         let body = self.card_body(item, c, cx);
-        let source = label(self, SharedString::from(format!("src-{}", item.id)), item.source_app.clone().unwrap_or_default(), cx);
+        let source = label(self, SharedString::from(format!("src-{}", item.id)), item.source_app.clone().unwrap_or_else(|| type_label(item.item_type).to_string()), cx);
+        let title = if item.title.trim().is_empty() { type_label(item.item_type).to_string() } else { item.title.clone() };
+        let meta = size_label(item);
+        let swatch = (item.item_type == ItemType::Color).then(|| crate::logic::parse_color(&item.content)).flatten()
+            .map(|rgb| gpui::Rgba { r: rgb.r as f32 / 255., g: rgb.g as f32 / 255., b: rgb.b as f32 / 255., a: rgb.a.unwrap_or(1.) as f32 });
         let menu_index = index;
+        let shade = gpui::black();
         div()
             .id(SharedString::from(format!("card-{}", item.id)))
             .flex_none()
             .w(px(CARD_W))
             .h_full()
-            .flex()
-            .flex_col()
-            .rounded(px(14.))
-            .bg(c.raised)
+            .relative()
+            .rounded(px(INNER_RADIUS))
+            .bg(glass_fill(c, 0.05))
+            .when_some(swatch, |d, s| d.bg(s))
             .border_2()
-            .border_color(if selected { c.accent } else { c.border_subtle })
+            .border_color(if selected { c.accent } else { glass_edge(c) })
             .overflow_hidden()
             .cursor_pointer()
+            .child(div().absolute().top(px(40.)).left_0().right_0().bottom(px(44.)).px(px(12.)).overflow_hidden().child(body))
             .child(
                 div()
-                    .h(px(34.))
-                    .flex_none()
-                    .px(px(12.))
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .right(px(8.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .bg(accent.opacity(0.14))
+                    .gap(px(6.))
                     .text_size(px(11.))
-                    .child(div().text_color(accent).font_weight(gpui::FontWeight::SEMIBOLD).child(type_label(item.item_type)))
                     .child(
                         div()
+                            .min_w_0()
+                            .h(px(22.))
+                            .pl(px(6.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded_full()
+                            .bg(shade.opacity(0.35))
+                            .text_color(gpui::white().opacity(0.92))
+                            .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                            .child(source.overflow_hidden().whitespace_nowrap()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .gap(px(6.))
-                            .text_color(c.text_tertiary)
+                            .text_color(c.text_secondary)
                             .when(item.stack_order.is_some(), |d| d.child(div().text_color(c.stack).child("STACK")))
                             .when(item.pinned, |d| d.child(div().text_color(c.pin).child("PIN")))
                             .child(age(item.created_at)),
                     ),
             )
-            .child(div().flex_1().min_h_0().p(px(12.)).overflow_hidden().child(body))
             .child(
                 div()
-                    .h(px(28.))
-                    .flex_none()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .pt(px(22.))
+                    .pb(px(10.))
                     .px(px(12.))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(c.text_tertiary)
-                    .child(source.overflow_hidden().whitespace_nowrap())
-                    .child(size_label(item)),
+                    .flex_col()
+                    .gap(px(2.))
+                    .bg(gpui::linear_gradient(180., gpui::linear_color_stop(shade.opacity(0.), 0.), gpui::linear_color_stop(shade.opacity(0.72), 1.)))
+                    .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(gpui::white()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                    .child(div().text_size(px(10.)).text_color(gpui::white().opacity(0.7)).overflow_hidden().whitespace_nowrap().child(meta)),
             )
             .on_click(move |event, _, cx| {
                 with_ctl(cx, |c| c.select(index));
@@ -638,8 +617,8 @@ impl OverlayView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(div().h(px(96.)).rounded(px(10.)).border_1().border_color(c.border_subtle).when_some(swatch, |d, s| d.bg(s)))
-                    .child(value.font_family("monospace").text_size(px(13.)))
+                    .when(swatch.is_none(), |d| d.child(div().text_color(c.text_tertiary).child("Unrecognized color")))
+                    .child(value.font_family("monospace").text_size(px(13.)).text_color(on_swatch(swatch)))
                     .into_any_element()
             }
             ItemType::Link => {
@@ -884,15 +863,12 @@ fn hint_bar(ctl: &Controller, c: &Colors, cx: &App) -> impl IntoElement + use<> 
     let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
     let notice = ctl.notice.clone();
     div()
-        .h(px(36.))
+        .h(px(20.))
         .flex_none()
-        .px(px(16.))
+        .px(px(4.))
         .flex()
         .items_center()
         .gap(px(16.))
-        .bg(c.surface)
-        .border_t_1()
-        .border_color(c.border_subtle)
         .child(hint(&["←", "→"], "Select", cx))
         .child(hint(&["Enter"], "Copy & close", cx))
         .child(hint(&[primary, "C"], "Copy", cx))
@@ -980,8 +956,8 @@ fn stack_panel(ctl: &Controller, c: &Colors, cx: &App) -> impl IntoElement + use
         .flex_col()
         .gap(px(8.))
         .p(px(12.))
-        .bg(c.surface)
-        .border_l_1()
+        .rounded(px(INNER_RADIUS)).bg(glass_fill(c, 0.05))
+        .border_1()
         .border_color(c.border_subtle)
         .child(
             div()
@@ -1099,8 +1075,8 @@ fn close_button(c: &Colors) -> impl IntoElement {
     div()
         .id("overlay-close")
         .flex_none()
-        .size(px(28.))
-        .rounded_full()
+        .size(px(38.))
+        .rounded(px(INNER_RADIUS))
         .flex()
         .items_center()
         .justify_center()
@@ -1111,4 +1087,77 @@ fn close_button(c: &Colors) -> impl IntoElement {
         .hover(move |s| s.bg(danger).text_color(on))
         .child("×")
         .on_click(|_, _, cx| with_ctl(cx, |c| c.hide()))
+}
+
+/// Panel tint opacity. Where the platform blurs what is behind the window
+/// (macOS, Windows, KDE) the panel is lighter glass; GNOME/X11 cannot blur,
+/// so a denser tint keeps text legible over busy windows.
+pub fn glass_alpha() -> f32 {
+    if cfg!(any(target_os = "macos", target_os = "windows")) { 0.74 } else { 0.88 }
+}
+
+/// Translucent fill that reads as a lighter layer of the same glass in both
+/// themes (white on dark, black on light).
+fn glass_fill(c: &Colors, alpha: f32) -> gpui::Hsla {
+    let base = if c.canvas.l < 0.5 { gpui::white() } else { gpui::black() };
+    base.opacity(alpha)
+}
+
+/// The hairline that catches light on the glass edge.
+fn glass_edge(c: &Colors) -> gpui::Hsla {
+    glass_fill(c, 0.10)
+}
+
+/// Readable text on a color swatch.
+fn on_swatch(swatch: Option<gpui::Rgba>) -> gpui::Hsla {
+    match swatch {
+        Some(s) if 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b > 0.55 => gpui::black().opacity(0.85),
+        Some(_) => gpui::white(),
+        None => gpui::white().opacity(0.85),
+    }
+}
+
+/// A view or board pill with its count badge.
+fn pill(id: SharedString, name: SharedString, count: usize, active: bool, dot: Option<gpui::Hsla>, c: &Colors) -> gpui::Stateful<gpui::Div> {
+    let (fg, badge) = if active { (c.on_accent, gpui::black().opacity(0.22)) } else { (c.text, glass_fill(c, 0.08)) };
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(28.))
+        .pl(px(10.))
+        .pr(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .text_size(px(12.))
+        .cursor_pointer()
+        .when(active, |d| d.bg(c.accent))
+        .when(!active, |d| d.bg(glass_fill(c, 0.06)).hover(|s| s.bg(glass_fill(c, 0.12))))
+        .text_color(fg)
+        .when_some(dot, |d, dot| d.child(div().size(px(7.)).rounded_full().bg(dot)))
+        .child(div().max_w(px(140.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+        .child(div().px(px(6.)).rounded_full().bg(badge).text_size(px(10.)).font_weight(gpui::FontWeight::SEMIBOLD).child(count.to_string()))
+}
+
+fn glass_button(id: &'static str, text: SharedString, active: bool, dot: Option<gpui::Hsla>, c: &Colors) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(28.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(10.))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .when(active, |d| d.bg(c.accent_soft).text_color(c.accent))
+        .when(!active, |d| d.bg(glass_fill(c, 0.06)).text_color(c.text_secondary).hover(|s| s.bg(glass_fill(c, 0.12)).text_color(c.text)))
+        .when_some(dot, |d, dot| d.child(div().size(px(7.)).rounded_full().bg(dot)))
+        .child(text)
+}
+
+fn link(id: &'static str, text: &'static str, hover: gpui::Hsla, c: &Colors) -> gpui::Stateful<gpui::Div> {
+    div().id(id).flex_none().text_size(px(11.)).text_color(c.text_tertiary).cursor_pointer().hover(move |s| s.text_color(hover)).child(text)
 }
