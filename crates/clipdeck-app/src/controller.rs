@@ -399,6 +399,17 @@ impl Controller {
         self.commands.push(Command::Redraw);
     }
 
+    /// While Settings records a shortcut, the global grab is released so the
+    /// recorder sees every combination (an X11 grab would swallow the current
+    /// one). Releasing sends an empty accelerator, which registers nothing;
+    /// restoring re-registers the saved shortcut.
+    pub fn suspend_shortcut(&mut self, suspended: bool) {
+        if let Some(tx) = &self.ports.accel {
+            let accel = if suspended { String::new() } else { self.app.settings().shortcut.clone() };
+            tx.send(accel).ok();
+        }
+    }
+
     /* ===================== windows ===================== */
 
     pub fn show(&mut self) {
@@ -1095,6 +1106,20 @@ mod tests {
         c.dialog_confirm();
         assert!(c.commands.contains(&Command::SaveImage { id: "i".into() }));
         drop(c); // Windows cannot delete a profile whose database is open.
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recording_releases_the_global_shortcut_and_restores_the_saved_one() {
+        let (c, _rx, root) = fixture();
+        let (tx, accel) = channel();
+        let mut c = Controller { ports: Ports { accel: Some(tx), ..Ports::default() }, ..c };
+        c.suspend_shortcut(true);
+        assert_eq!(accel.try_recv().unwrap(), "", "an empty accelerator registers nothing");
+        assert!(clipdeck_daemon::hotkey::parse_hotkey("").is_none());
+        c.suspend_shortcut(false);
+        assert_eq!(accel.try_recv().unwrap(), c.app.settings().shortcut);
+        drop(c);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
