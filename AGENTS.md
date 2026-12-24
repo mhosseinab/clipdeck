@@ -151,6 +151,10 @@ legacy Linux app via `release-linux-legacy.yml`. Pushing a tag IS a release:
 never do it unless the user says so. Pull requests and `workflow_dispatch`
 run publish-free dry runs.
 Packaging scripts live in `scripts/release/`, macOS bundle data in `packaging/macos/`.
+`vendor/arboard` is arboard 3.7.0 with one X11 fix (serve the advertised
+`text/plain;charset=utf-8|UTF-8` targets; GNOME Wayland apps request them).
+Both workspaces use it via `[patch.crates-io]`; see its `CLIPDECK-PATCH.md`.
+`scripts/qa/clipwatch.py` logs X CLIPBOARD owner changes for paste QA.
 
 ## Build, test, verify
 
