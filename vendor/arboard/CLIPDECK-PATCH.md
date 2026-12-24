@@ -11,5 +11,9 @@ Only what a path dependency needs is kept: the manifest (its `[[example]]`
 entries removed), `src/`, the licenses and the README. Upstream's examples,
 tools, CI workflow and lockfile are omitted.
 
+Upstream: issue https://github.com/1Password/arboard/issues/260, fixed by the
+equivalent PR https://github.com/1Password/arboard/pull/261 (open at the time
+of vendoring).
+
 Drop this directory and the `[patch.crates-io]` entries once an arboard
-release serves every target it advertises.
+release includes that fix.
