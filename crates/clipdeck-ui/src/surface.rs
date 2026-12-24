@@ -457,9 +457,11 @@ pub fn extend<V: TextHost>(view: &mut V, right: bool, cx: &mut Context<V>) -> bo
 /// Renders the open text menu, if any.
 pub fn menu<V: TextHost>(view: &mut V, cx: &mut Context<V>) -> Option<impl IntoElement + use<V>> {
     let c: Colors = colors(cx);
+    let open = view.surface().menu.clone()?;
+    // Read the clipboard only for an open menu: on X11 each read is several
+    // blocking selection round trips, and this runs on every render.
     let has_clipboard = cx.read_from_clipboard().and_then(|c| c.text()).is_some_and(|t| !t.is_empty());
     let s = view.surface();
-    let open = s.menu.clone()?;
     let (len, sel) = if open.editable {
         let field = s.fields.get(&open.owner).cloned().unwrap_or_default();
         (field.text.len(), field.selection())
