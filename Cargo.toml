@@ -43,3 +43,9 @@ strip = true
 # chain); see vendor/gpui_wgpu/PATCHES.md. Drop once upstream has it.
 [patch."https://github.com/zed-industries/zed"]
 gpui_wgpu = { path = "vendor/gpui_wgpu" }
+
+# arboard 3.7.0 advertises text/plain;charset=utf-8 and ;charset=UTF-8 on X11
+# but refused requests for them, so GNOME Wayland apps pasted nothing.
+# See vendor/arboard/CLIPDECK-PATCH.md.
+[patch.crates-io]
+arboard = { path = "vendor/arboard" }

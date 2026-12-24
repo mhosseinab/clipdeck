@@ -12,3 +12,9 @@ repository = "https://github.com/mhosseinab/clipdeck"
 [profile.release]
 lto = "thin"
 strip = true
+
+# arboard 3.7.0 advertises text/plain;charset=utf-8 and ;charset=UTF-8 on X11
+# but refused requests for them, so GNOME Wayland apps pasted nothing.
+# See vendor/arboard/CLIPDECK-PATCH.md.
+[patch.crates-io]
+arboard = { path = "../../vendor/arboard" }
