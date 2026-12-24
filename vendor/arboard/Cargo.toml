@@ -48,32 +48,6 @@ wl-clipboard-rs = ["dep:wl-clipboard-rs"]
 name = "arboard"
 path = "src/lib.rs"
 
-[[example]]
-name = "daemonize"
-path = "examples/daemonize.rs"
-
-[[example]]
-name = "get_image"
-path = "examples/get_image.rs"
-required-features = ["image-data"]
-
-[[example]]
-name = "hello_world"
-path = "examples/hello_world.rs"
-
-[[example]]
-name = "set_get_html"
-path = "examples/set_get_html.rs"
-
-[[example]]
-name = "set_image"
-path = "examples/set_image.rs"
-required-features = ["image-data"]
-
-[[example]]
-name = "wait-once"
-path = "examples/wait-once.rs"
-
 [dependencies]
 
 [dev-dependencies.env_logger]

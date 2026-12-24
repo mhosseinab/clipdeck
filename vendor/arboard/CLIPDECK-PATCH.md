@@ -7,5 +7,9 @@ the stored `UTF8_STRING` data. Upstream advertises both names in `TARGETS`
 but refuses them, and GNOME's XWayland bridge forwards Wayland apps' MIME
 requests verbatim, so those apps pasted nothing.
 
+Only what a path dependency needs is kept: the manifest (its `[[example]]`
+entries removed), `src/`, the licenses and the README. Upstream's examples,
+tools, CI workflow and lockfile are omitted.
+
 Drop this directory and the `[patch.crates-io]` entries once an arboard
 release serves every target it advertises.
