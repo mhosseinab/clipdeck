@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "clipdeck-app"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "arboard",
  "clipdeck-core",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "clipdeck-spec"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "serde_json",
  "url",
