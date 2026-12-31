@@ -102,7 +102,12 @@ impl Worker {
         // short, disjoint borrows of the clipboard; state updates happen after
         let text = {
             let Some(clip) = self.clipboard() else { return };
-            clip.get_text().unwrap_or_default()
+            match readable_text(clip.get_text()) {
+                Some(text) => text,
+                // The owner did not answer or the read failed: the content is unknown, not
+                // empty. Keep the signature, or the next good read re-captures old content.
+                None => return,
+            }
         };
         let sig = sha16(text.as_bytes());
         let sig_changed = sig != self.last_sig;
@@ -209,6 +214,16 @@ impl Worker {
     }
 }
 
+/// Text a clipboard read observed: `None` when nothing was observed (no answer, a broken
+/// connection), as opposed to a clipboard that holds no text.
+fn readable_text(read: Result<String, arboard::Error>) -> Option<String> {
+    match read {
+        Ok(text) => Some(text),
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -305,6 +320,16 @@ fn image_changed(previous_hash: &str, current_hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unanswered_reads_are_not_mistaken_for_an_empty_clipboard() {
+        assert_eq!(readable_text(Ok("a".into())).as_deref(), Some("a"));
+        assert_eq!(readable_text(Err(arboard::Error::ContentNotAvailable)).as_deref(), Some(""));
+        assert_eq!(
+            readable_text(Err(arboard::Error::Unknown { description: "the clipboard owner did not answer in time".into() })),
+            None
+        );
+    }
 
     #[test]
     fn percent_decode_handles_any_unicode_without_panicking() {
