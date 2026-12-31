@@ -33,7 +33,7 @@ use x11rb::{
 	protocol::{
 		xproto::{
 			Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-			PropertyNotifyEvent, SelectionNotifyEvent, SelectionRequestEvent, Time, WindowClass,
+			SelectionNotifyEvent, SelectionRequestEvent, Time, WindowClass,
 			SELECTION_NOTIFY_EVENT,
 		},
 		Event,
@@ -134,6 +134,9 @@ struct Inner {
 	handover_cv: Condvar,
 
 	serve_stopped: AtomicBool,
+
+	/// The window clipboard reads are requested on, created on first use.
+	reader: Mutex<Option<Reader>>,
 }
 
 impl XContext {
@@ -199,10 +202,41 @@ struct ClipboardData {
 	format: Atom,
 }
 
-enum ReadSelNotifyResult {
-	GotData(Vec<u8>),
-	IncrStarted,
-	EventNotRecognized,
+fn failed<E: std::fmt::Display>(e: E) -> ReadError {
+	ReadError::Failed(into_unknown(e))
+}
+
+/// Why one format could not be read.
+enum ReadError {
+	/// The owner does not offer the format.
+	Refused,
+	/// The owner did not answer in time.
+	TimedOut,
+	Failed(Error),
+}
+
+/// The requestor window that every read uses (ClipDeck patch, see `Inner::read`).
+struct Reader {
+	ctx: XContext,
+	/// Request properties used in turn, so a late reply cannot pass for the current one.
+	properties: Vec<Atom>,
+	next: usize,
+}
+
+impl Reader {
+	fn new(_atoms: &Atoms) -> Result<Self> {
+		let ctx = XContext::new()?;
+		let cookies = (0..8)
+			.map(|i| ctx.conn.intern_atom(false, format!("ARBOARD_READ_{i}").as_bytes()))
+			.collect::<std::result::Result<Vec<_>, _>>()
+			.map_err(into_unknown)?;
+		let properties = cookies
+			.into_iter()
+			.map(|c| c.reply().map(|r| r.atom))
+			.collect::<std::result::Result<Vec<_>, _>>()
+			.map_err(into_unknown)?;
+		Ok(Self { ctx, properties, next: 0 })
+	}
 }
 
 impl Inner {
@@ -220,6 +254,7 @@ impl Inner {
 			handover_state: Mutex::new(ManagerHandoverState::Idle),
 			handover_cv: Condvar::new(),
 			serve_stopped: AtomicBool::new(false),
+			reader: Mutex::new(None),
 		})
 	}
 
@@ -302,6 +337,13 @@ impl Inner {
 	/// `formats` must be a slice of atoms, where each atom represents a target format.
 	/// The first format from `formats`, which the clipboard owner supports will be the
 	/// format of the return value.
+	///
+	/// ClipDeck patch: one requestor window is kept and reused for every read, so a reply
+	/// that arrives after a timeout reaches a live window instead of a destroyed one, and
+	/// each request uses its own property so such a late reply is recognised and ignored.
+	/// A timeout ends the read with [`Error::Unknown`] instead of trying the remaining
+	/// formats (which would stall for up to 4 s each) and is not reported as
+	/// [`Error::ContentNotAvailable`], so callers can tell "no such content" from "no answer".
 	fn read(&self, formats: &[Atom], selection: LinuxClipboardKind) -> Result<ClipboardData> {
 		// if we are the current owner, we can get the current clipboard ourselves
 		if self.is_owner(selection)? {
@@ -317,62 +359,74 @@ impl Inner {
 			}
 			return Err(Error::ContentNotAvailable);
 		}
-		// if let Some(data) = self.data.read().clone() {
-		//     return Ok(data)
-		// }
-		let reader = XContext::new()?;
+
+		let mut guard = self.reader.lock();
+		if guard.is_none() {
+			*guard = Some(Reader::new(&self.atoms)?);
+		}
+		let reader = guard.as_mut().expect("reader was just created");
 
 		trace!("Trying to get the clipboard data.");
+		let mut result = Err(Error::ContentNotAvailable);
 		for format in formats {
-			match self.read_single(&reader, selection, *format) {
-				Ok(bytes) => {
-					return Ok(ClipboardData { bytes, format: *format });
+			match self.read_single(reader, selection, *format) {
+				Ok((bytes, format)) => {
+					result = Ok(ClipboardData { bytes, format });
+					break;
 				}
-				Err(Error::ContentNotAvailable) => {
-					continue;
+				Err(ReadError::Refused) => continue,
+				Err(ReadError::TimedOut) => {
+					result = Err(Error::unknown("the clipboard owner did not answer in time"));
+					break;
 				}
-				Err(e) => return Err(e),
+				Err(ReadError::Failed(e)) => {
+					result = Err(e);
+					break;
+				}
 			}
 		}
-		Err(Error::ContentNotAvailable)
+		if matches!(result, Err(Error::Unknown { .. })) {
+			// A broken connection is not reused; a timed-out one is, so late replies land.
+			if reader.ctx.conn.flush().is_err() {
+				*guard = None;
+			}
+		}
+		result
 	}
 
+	/// Requests `target_format` and returns the bytes and the format to interpret them as.
 	fn read_single(
 		&self,
-		reader: &XContext,
+		reader: &mut Reader,
 		selection: LinuxClipboardKind,
 		target_format: Atom,
-	) -> Result<Vec<u8>> {
-		// Delete the property so that we can detect (using property notify)
-		// when the selection owner receives our request.
-		reader
-			.conn
-			.delete_property(reader.win_id, self.atoms.ARBOARD_CLIPBOARD)
-			.map_err(into_unknown)?;
+	) -> Result<(Vec<u8>, Atom), ReadError> {
+		let ctx = &reader.ctx;
+		// Discard what earlier, timed-out requests left behind.
+		while ctx.conn.poll_for_event().map_err(failed)?.is_some() {}
 
-		// request to convert the clipboard selection to our data type(s)
-		reader
-			.conn
+		reader.next = (reader.next + 1) % reader.properties.len();
+		let property = reader.properties[reader.next];
+		ctx.conn.delete_property(ctx.win_id, property).map_err(failed)?;
+		ctx.conn
 			.convert_selection(
-				reader.win_id,
+				ctx.win_id,
 				self.atom_of(selection),
 				target_format,
-				self.atoms.ARBOARD_CLIPBOARD,
+				property,
 				Time::CURRENT_TIME,
 			)
-			.map_err(into_unknown)?;
-		reader.conn.sync().map_err(into_unknown)?;
+			.map_err(failed)?;
+		ctx.conn.sync().map_err(failed)?;
 
 		trace!("Finished `convert_selection`");
 
 		let mut incr_data: Vec<u8> = Vec::new();
-		let mut using_incr = false;
-
+		let mut incr_type: Option<Atom> = None;
 		let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 
 		while Instant::now() < timeout_end {
-			let event = reader.conn.poll_for_event().map_err(into_unknown)?;
-			let event = match event {
+			let event = match ctx.conn.poll_for_event().map_err(failed)? {
 				Some(e) => e,
 				None => {
 					std::thread::sleep(Duration::from_millis(1));
@@ -380,48 +434,81 @@ impl Inner {
 				}
 			};
 			match event {
-				// The first response after requesting a selection.
 				Event::SelectionNotify(event) => {
-					trace!("Read SelectionNotify");
-					let result = self.handle_read_selection_notify(
-						reader,
-						target_format,
-						&mut using_incr,
-						&mut incr_data,
-						event,
-					)?;
-					match result {
-						ReadSelNotifyResult::GotData(data) => return Ok(data),
-						ReadSelNotifyResult::IncrStarted => {
-							// This means we received an indication that an the
-							// data is going to be sent INCRementally. Let's
-							// reset our timeout.
-							timeout_end += SHORT_TIMEOUT_DUR;
+					// Only the answer to this request counts; anything else is a late
+					// answer to an earlier one.
+					if event.requestor != ctx.win_id
+						|| event.selection != self.atom_of(selection)
+						|| event.target != target_format
+						|| (event.property != property && event.property != NONE)
+					{
+						continue;
+					}
+					if event.property == NONE {
+						return Err(ReadError::Refused);
+					}
+					if incr_type.is_some() {
+						continue;
+					}
+					// Any type: owners do not always answer with the target's own type.
+					let reply = ctx
+						.conn
+						.get_property(true, ctx.win_id, property, AtomEnum::ANY, 0, u32::MAX / 4)
+						.map_err(failed)?
+						.reply()
+						.map_err(failed)?;
+					if reply.type_ == self.atoms.INCR {
+						trace!("Receiving INCR segments");
+						if reply.value_len == 4 {
+							let min = reply.value32().and_then(|mut v| v.next()).unwrap_or(0);
+							incr_data.reserve(min as usize);
 						}
-						ReadSelNotifyResult::EventNotRecognized => (),
+						incr_type = Some(target_format);
+						timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
+						continue;
 					}
+					if reply.type_ == NONE {
+						return Err(ReadError::Refused);
+					}
+					return Ok((reply.value, self.read_format(target_format, reply.type_)));
 				}
-				// If the previous SelectionNotify event specified that the data
-				// will be sent in INCR segments, each segment is transferred in
-				// a PropertyNotify event.
+				// INCR segments arrive as new values of the property.
 				Event::PropertyNotify(event) => {
-					let result = self.handle_read_property_notify(
-						reader,
-						target_format,
-						using_incr,
-						&mut incr_data,
-						&mut timeout_end,
-						event,
-					)?;
-					if result {
-						return Ok(incr_data);
+					if incr_type.is_none()
+						|| event.window != ctx.win_id
+						|| event.atom != property
+						|| event.state != Property::NEW_VALUE
+					{
+						continue;
 					}
+					let reply = ctx
+						.conn
+						.get_property(true, ctx.win_id, property, AtomEnum::ANY, 0, u32::MAX / 4)
+						.map_err(failed)?
+						.reply()
+						.map_err(failed)?;
+					if reply.value_len == 0 {
+						let format = self.read_format(target_format, reply.type_);
+						return Ok((std::mem::take(&mut incr_data), format));
+					}
+					incr_data.extend(reply.value);
+					timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 				}
 				_ => log::trace!("An unexpected event arrived while reading the clipboard."),
 			}
 		}
 		log::info!("Time-out hit while reading the clipboard.");
-		Err(Error::ContentNotAvailable)
+		Err(ReadError::TimedOut)
+	}
+
+	/// The format to interpret a reply as: Latin-1 `STRING` data stays `STRING`, so text
+	/// requested as UTF-8 but answered as `STRING` is decoded correctly.
+	fn read_format(&self, requested: Atom, received: Atom) -> Atom {
+		if received == self.atoms.STRING {
+			self.atoms.STRING
+		} else {
+			requested
+		}
 	}
 
 	fn atom_of(&self, selection: LinuxClipboardKind) -> Atom {
@@ -489,113 +576,6 @@ impl Inner {
 				}
 			}
 		})
-	}
-
-	fn handle_read_selection_notify(
-		&self,
-		reader: &XContext,
-		target_format: u32,
-		using_incr: &mut bool,
-		incr_data: &mut Vec<u8>,
-		event: SelectionNotifyEvent,
-	) -> Result<ReadSelNotifyResult> {
-		// The property being set to NONE means that the `convert_selection`
-		// failed.
-
-		// According to: https://tronche.com/gui/x/icccm/sec-2.html#s-2.4
-		// the target must be set to the same as what we requested.
-		if event.property == NONE || event.target != target_format {
-			return Err(Error::ContentNotAvailable);
-		}
-		if self.kind_of(event.selection).is_none() {
-			log::info!("Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected.");
-			return Ok(ReadSelNotifyResult::EventNotRecognized);
-		}
-		if *using_incr {
-			log::warn!("Received a SelectionNotify while already expecting INCR segments.");
-			return Ok(ReadSelNotifyResult::EventNotRecognized);
-		}
-		// request the selection
-		let mut reply = reader
-			.conn
-			.get_property(true, event.requestor, event.property, event.target, 0, u32::MAX / 4)
-			.map_err(into_unknown)?
-			.reply()
-			.map_err(into_unknown)?;
-
-		// trace!("Property.type: {:?}", self.atom_name(reply.type_));
-
-		// we found something
-		if reply.type_ == target_format {
-			Ok(ReadSelNotifyResult::GotData(reply.value))
-		} else if reply.type_ == self.atoms.INCR {
-			// Note that we call the get_property again because we are
-			// indicating that we are ready to receive the data by deleting the
-			// property, however deleting only works if the type matches the
-			// property type. But the type didn't match in the previous call.
-			reply = reader
-				.conn
-				.get_property(
-					true,
-					event.requestor,
-					event.property,
-					self.atoms.INCR,
-					0,
-					u32::MAX / 4,
-				)
-				.map_err(into_unknown)?
-				.reply()
-				.map_err(into_unknown)?;
-			log::trace!("Receiving INCR segments");
-			*using_incr = true;
-			if reply.value_len == 4 {
-				let min_data_len = reply.value32().and_then(|mut vals| vals.next()).unwrap_or(0);
-				incr_data.reserve(min_data_len as usize);
-			}
-			Ok(ReadSelNotifyResult::IncrStarted)
-		} else {
-			// this should never happen, we have sent a request only for supported types
-			Err(Error::unknown("incorrect type received from clipboard"))
-		}
-	}
-
-	/// Returns Ok(true) when the incr_data is ready
-	fn handle_read_property_notify(
-		&self,
-		reader: &XContext,
-		target_format: u32,
-		using_incr: bool,
-		incr_data: &mut Vec<u8>,
-		timeout_end: &mut Instant,
-		event: PropertyNotifyEvent,
-	) -> Result<bool> {
-		if event.atom != self.atoms.ARBOARD_CLIPBOARD || event.state != Property::NEW_VALUE {
-			return Ok(false);
-		}
-		if !using_incr {
-			// This must mean the selection owner received our request, and is
-			// now preparing the data
-			return Ok(false);
-		}
-		let reply = reader
-			.conn
-			.get_property(true, event.window, event.atom, target_format, 0, u32::MAX / 4)
-			.map_err(into_unknown)?
-			.reply()
-			.map_err(into_unknown)?;
-
-		// log::trace!("Received segment. value_len {}", reply.value_len,);
-		if reply.value_len == 0 {
-			// This indicates that all the data has been sent.
-			return Ok(true);
-		}
-		incr_data.extend(reply.value);
-
-		// Let's reset our timeout, since we received a valid chunk.
-		*timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
-
-		// Not yet complete
-		Ok(false)
 	}
 
 	fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
